@@ -224,6 +224,40 @@ def math_clear(view):
             pass
 
 
+def make_fix_view(payload, parent=None):
+    """纠错页：跑 web/pc_fix.html，把题干/选项/答案/解析注入进去。
+
+    交互完全在网页里（选项可点、解析可改），Python 只通过 location.hash 收结果：
+      #klfix-save:<json>  /  #klfix-ai:<json>  /  #klfix-cancel
+    """
+    if not HAVE_WEBENGINE:
+        raise RuntimeError("PyQtWebEngine not available")
+    page_path = os.path.join(WEB_DIR, "pc_fix.html")
+    if not os.path.exists(page_path):
+        raise RuntimeError("pc_fix.html not found")
+
+    view = QWebEngineView(parent)
+    st = view.settings()
+    st.setAttribute(QWebEngineSettings.JavascriptEnabled, True)
+    st.setAttribute(QWebEngineSettings.LocalContentCanAccessFileUrls, True)
+    st.setAttribute(QWebEngineSettings.LocalContentCanAccessRemoteUrls, True)
+    st.setAttribute(QWebEngineSettings.JavascriptCanOpenWindows, False)
+    st.setAttribute(QWebEngineSettings.ShowScrollBars, True)
+    view.setContextMenuPolicy(Qt.NoContextMenu)
+
+    js = "window.__KLFIX__ = %s;" % json.dumps(payload or {}, ensure_ascii=False)
+    scr = QWebEngineScript()
+    scr.setName("kl_fix_data")
+    scr.setInjectionPoint(QWebEngineScript.DocumentCreation)
+    scr.setWorldId(QWebEngineScript.MainWorld)
+    scr.setRunsOnSubFrames(False)
+    scr.setSourceCode(js)
+    view.page().scripts().insert(scr)
+    view._kl_fix_script = scr
+    view.load(QUrl.fromLocalFile(page_path))
+    return view
+
+
 _WARM = {"win": None, "tries": 0}
 
 

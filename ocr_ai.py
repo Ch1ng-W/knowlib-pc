@@ -346,3 +346,27 @@ class AiClient:
             "comment": str(j.get("comment") or "").strip(),
             "cost": time.time() - t0,
         }
+
+    def explain(self, question, answer):
+        """根据「已确认正确的题目 + 答案」重写解析（纠错页的 AI 重新解析）。"""
+        cfg = self.cfg
+        sys_p = (
+            "你是讲解老师。用户已经确认了这道题的正确答案，请只写解析。\n"
+            "要求：1) 不要复述题干，不要说「根据题意」「答案选X」这种废话；\n"
+            "2) 先一句结论式原因，再分步讲清思路（必要时分 2~3 步）；\n"
+            "3) 公式用 LaTeX（行内 $...$，块级 $$...$$）；\n"
+            "4) 简洁中文，总长度 60~220 字；5) 只输出解析正文，不要加「解析：」前缀。"
+        )
+        user_p = "题目：%s\n\n正确答案：%s" % (
+            (question or "").strip()[:1200],
+            (answer or "").strip()[:300],
+        )
+        c = self._client()
+        r = c.chat.completions.create(
+            model=cfg.get("model"),
+            messages=[{"role": "system", "content": sys_p},
+                      {"role": "user", "content": user_p}],
+            temperature=float(cfg.get("temperature", 0.2)),
+            max_tokens=int(cfg.get("max_tokens", 900)),
+        )
+        return (r.choices[0].message.content or "").strip()

@@ -1,0 +1,275 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>纠错</title>
+<link rel="stylesheet" href="katex/katex.inline.css">
+<script src="katex/katex.min.js"></script>
+<style>
+:root{
+  --bg:#f4f5f7; --card:#ffffff; --fg:#111114; --fg2:#6e6e73; --line:#00000014;
+  --accent:#0A84FF; --soft:#0A84FF14; --ok:#34C759; --okbg:#34C75918;
+  --shadow:0 4px 18px #0000000d;
+}
+@media (prefers-color-scheme:dark){
+  :root{--bg:#0e0f12; --card:#1c1c1f; --fg:#f2f2f5; --fg2:#9a9aa0; --line:#ffffff1f;
+        --soft:#0A84FF22; --okbg:#34C75922; --shadow:0 4px 18px #00000040;}
+}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;background:var(--bg);color:var(--fg);
+  font-family:-apple-system,BlinkMacSystemFont,"HarmonyOS Sans SC","PingFang SC","Microsoft YaHei UI","Microsoft YaHei",sans-serif;
+  font-size:16px;line-height:1.8;-webkit-font-smoothing:antialiased}
+.wrap{max-width:820px;margin:0 auto;padding:22px 24px 30px}
+.head{display:flex;align-items:center;gap:10px;margin-bottom:14px}
+.chip{font-size:12px;color:#7C5CFF;background:#7C5CFF18;border-radius:999px;padding:3px 11px;font-weight:600}
+.head .t{font-size:15px;font-weight:700;color:var(--fg2)}
+.stage{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:22px 24px;box-shadow:var(--shadow)}
+.stem{font-size:18px;line-height:1.9;word-break:break-word}
+.sec{margin-top:18px}
+.lab{font-size:12px;color:var(--fg2);margin:0 0 6px;font-weight:600;letter-spacing:.02em}
+.opts{margin-top:6px}
+.opt{display:flex;gap:11px;align-items:flex-start;padding:11px 14px;border:1px solid var(--line);
+  border-radius:12px;margin:9px 0;cursor:pointer;transition:.12s;background:transparent}
+.opt:hover{background:var(--soft);border-color:var(--accent)}
+.opt .k{font-weight:700;color:var(--fg2);min-width:1.3em}
+.opt.picked{border-color:var(--accent);background:var(--soft)}
+.opt.picked .k{color:var(--accent)}
+.opt .mark{margin-left:auto;font-size:13px;font-weight:700;color:var(--accent)}
+textarea{width:100%;border:1px solid var(--line);border-radius:12px;background:var(--bg);color:var(--fg);
+  padding:12px 14px;font:inherit;font-size:15px;line-height:1.75;resize:vertical;
+  font-family:-apple-system,BlinkMacSystemFont,"HarmonyOS Sans SC","PingFang SC","Microsoft YaHei UI","Microsoft YaHei",sans-serif}
+textarea:focus{outline:none;border-color:var(--accent);background:var(--card)}
+textarea.stemedit{min-height:76px;font-size:16px}
+textarea.ansedit{min-height:64px}
+textarea.anaedit{min-height:104px}
+.result{margin-top:16px;border-top:1px dashed var(--line);padding-top:14px;font-size:14px;color:var(--fg2)}
+.result b{color:var(--accent);font-weight:700}
+.footbar{display:flex;align-items:center;gap:10px;margin-top:16px;flex-wrap:wrap}
+.footbar .sp{flex:1}
+.btn{border:none;border-radius:10px;padding:9px 18px;font-size:14px;font-weight:600;
+  background:var(--accent);color:#fff;cursor:pointer;font-family:inherit;transition:.12s}
+.btn:hover{filter:brightness(1.05)}
+.btn.ghost{background:transparent;color:var(--fg);border:1px solid var(--line);font-weight:500}
+.btn.ghost:hover{border-color:var(--accent);color:var(--accent)}
+.btn:disabled{opacity:.45;cursor:default}
+.toast{position:fixed;left:50%;bottom:26px;transform:translateX(-50%) translateY(12px);
+  background:#111114e6;color:#fff;font-size:13.5px;padding:8px 16px;border-radius:999px;
+  opacity:0;pointer-events:none;transition:.22s}
+.toast.on{opacity:1;transform:translateX(-50%) translateY(0)}
+.katex{font-size:1.02em}
+.katex-display{margin:.45em 0}
+.spin{display:inline-block;width:13px;height:13px;border:2px solid #ffffff66;border-top-color:#fff;
+  border-radius:50%;animation:sp .8s linear infinite;vertical-align:-2px;margin-right:6px}
+@keyframes sp{to{transform:rotate(360deg)}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="head">
+    <span class="chip" id="chip">题目</span>
+    <span class="t">纠错 · 只保存正确结果</span>
+  </div>
+
+  <div class="stage">
+    <div id="stemBox"></div>
+
+    <div class="sec" id="optSec" style="display:none">
+      <div class="lab">正确答案（点一下选中）</div>
+      <div class="opts" id="opts"></div>
+    </div>
+
+    <div class="sec" id="ansSec" style="display:none">
+      <div class="lab">答案</div>
+      <textarea class="ansedit" id="ansEdit" spellcheck="false"></textarea>
+    </div>
+
+    <div class="sec">
+      <div class="lab">解析</div>
+      <textarea class="anaedit" id="anaEdit" spellcheck="false" placeholder="可以留空，或点下面的「AI 重新解析」"></textarea>
+    </div>
+
+    <div class="result" id="result"></div>
+  </div>
+
+  <div class="footbar">
+    <button class="btn ghost" id="cancel">取消</button>
+    <span class="sp"></span>
+    <button class="btn ghost" id="ai">AI 重新解析</button>
+    <button class="btn" id="save">保存</button>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+var D = window.__KLFIX__ || {};
+var qtype = D.type || 'choice';       // choice / judge / fill / short
+var editableStem = (qtype === 'fill' || qtype === 'short');
+var picked = (D.answer || '').trim();
+var opts = D.options || [];
+
+function esc(s){
+  return String(s == null ? '' : s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+}
+function renderMathSeg(tex, display){
+  try{ return katex.renderToString(tex, {throwOnError:false, displayMode:!!display, output:'htmlAndMathml'}); }
+  catch(e){ return esc(tex); }
+}
+function textPart(t){
+  if(!t) return '';
+  var h = esc(t);
+  h = h.replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>');
+  h = h.replace(/`([^`]+)`/g, '<code>$1</code>');
+  h = h.replace(/\r?\n\r?\n/g, '<br><br>');
+  h = h.replace(/\r?\n/g, '<br>');
+  return h;
+}
+function md(src){
+  var s = String(src == null ? '' : src);
+  var out = [], last = 0, m;
+  var re = /\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]|\\\(([\s\S]+?)\\\)|\$([^$\n]+?)\$/g;
+  while((m = re.exec(s))){
+    out.push(textPart(s.slice(last, m.index)));
+    if(m[1] != null || m[2] != null){
+      out.push(renderMathSeg((m[1] != null ? m[1] : m[2]).trim(), true));
+    }else{
+      out.push(renderMathSeg((m[3] != null ? m[3] : m[4]).trim(), false));
+    }
+    last = m.index + m[0].length;
+  }
+  out.push(textPart(s.slice(last)));
+  return out.join('');
+}
+function toast(t){
+  var el = document.getElementById('toast');
+  el.textContent = t; el.classList.add('on');
+  clearTimeout(window.__tt);
+  window.__tt = setTimeout(function(){ el.classList.remove('on'); }, 2200);
+}
+
+function build(){
+  document.getElementById('chip').textContent = D.typeName || '题目';
+
+  var stemBox = document.getElementById('stemBox');
+  if(editableStem){
+    stemBox.innerHTML = '<div class="lab">题目（可直接修改）</div>'
+      + '<textarea class="stemedit" id="stemEdit" spellcheck="false"></textarea>';
+    document.getElementById('stemEdit').value = D.stem || '';
+  }else{
+    stemBox.innerHTML = '<div class="stem">' + md(D.stem || '') + '</div>';
+  }
+
+  if(opts.length){
+    document.getElementById('optSec').style.display = '';
+    document.getElementById('opts').innerHTML = opts.map(function(o){
+      var k = String(o.label || '').toUpperCase();
+      return '<div class="opt" data-k="' + esc(k) + '"><span class="k">' + esc(k) + '.</span>'
+           + '<span class="tx">' + md(o.text) + '</span><span class="mark"></span></div>';
+    }).join('');
+    document.querySelectorAll('#opts .opt').forEach(function(el){
+      el.onclick = function(){ picked = el.getAttribute('data-k'); paint(); };
+    });
+  }else if(qtype === 'fill' || qtype === 'short' || qtype === 'judge'){
+    if(qtype === 'judge'){
+      document.getElementById('optSec').style.display = '';
+      document.getElementById('opts').innerHTML =
+        '<div class="opt" data-k="对"><span class="k">对</span><span class="tx">正确</span><span class="mark"></span></div>'
+      + '<div class="opt" data-k="错"><span class="k">错</span><span class="tx">错误</span><span class="mark"></span></div>';
+      document.querySelectorAll('#opts .opt').forEach(function(el){
+        el.onclick = function(){ picked = el.getAttribute('data-k'); paint(); };
+      });
+      picked = judgeKey(picked);
+    }else{
+      document.getElementById('ansSec').style.display = '';
+      document.getElementById('ansEdit').value = picked || '';
+    }
+  }
+
+  document.getElementById('anaEdit').value = D.analysis || '';
+  paint();
+}
+
+function judgeKey(a){
+  a = String(a || '').trim();
+  if(/^(对|正确|√|✓|T|t|true|True|是|1)$/.test(a)) return '对';
+  if(/^(错|错误|×|✗|x|X|F|f|false|False|否|0)$/.test(a)) return '错';
+  return a;
+}
+
+function curAnswer(){
+  if(qtype === 'fill' || qtype === 'short'){
+    return (document.getElementById('ansEdit').value || '').trim();
+  }
+  return picked || '';
+}
+
+function paint(){
+  document.querySelectorAll('#opts .opt').forEach(function(el){
+    var k = el.getAttribute('data-k');
+    var on = (k === picked);
+    el.classList.toggle('picked', on);
+    var m = el.querySelector('.mark');
+    if(m) m.textContent = on ? '✓' : '';
+  });
+  var a = curAnswer();
+  var r = document.getElementById('result');
+  if(!a){
+    r.innerHTML = '还没选正确答案';
+  }else{
+    var body = esc(a);
+    if(qtype === 'choice' || qtype === 'judge'){
+      var o = opts.filter(function(x){ return String(x.label).toUpperCase() === a; })[0];
+      if(o) body += '．' + md(String(o.text || ''));
+    }else{
+      body = md(a);
+    }
+    r.innerHTML = '将保存：<b>' + body + '</b>';
+  }
+}
+
+function payload(){
+  var stem = editableStem ? (document.getElementById('stemEdit').value || '').trim() : (D.stem || '');
+  return {
+    stem: stem,
+    full: D.full || stem,
+    editable: !!editableStem,
+    answer: curAnswer(),
+    analysis: (document.getElementById('anaEdit').value || '').trim()
+  };
+}
+
+document.getElementById('cancel').onclick = function(){
+  location.hash = 'klfix-cancel';
+};
+
+document.getElementById('save').onclick = function(){
+  var p = payload();
+  if(!p.answer){ toast('先选正确答案'); return; }
+  location.hash = 'klfix-save:' + encodeURIComponent(JSON.stringify(p));
+};
+
+document.getElementById('ai').onclick = function(){
+  var p = payload();
+  if(!p.answer){ toast('先选正确答案'); return; }
+  var b = document.getElementById('ai');
+  b.disabled = true;
+  b.innerHTML = '<span class="spin"></span>正在生成…';
+  window.__aiBtn = b;
+  location.hash = 'klfix-ai:' + encodeURIComponent(JSON.stringify(p));
+};
+
+window.klSetAnalysis = function(txt){
+  document.getElementById('anaEdit').value = txt || '';
+  var b = window.__aiBtn;
+  if(b){ b.disabled = false; b.textContent = 'AI 重新解析'; }
+  toast('解析已重新生成，确认后点保存');
+};
+window.klAiFailed = function(msg){
+  var b = window.__aiBtn;
+  if(b){ b.disabled = false; b.textContent = 'AI 重新解析'; }
+  toast(msg || '生成失败');
+};
+
+build();
+</script>
+</body>
+</html>

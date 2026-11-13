@@ -385,6 +385,86 @@ def split_qa(full):
     return _answer_text(ans), _trim_marks(tail)
 
 
+# ---------------------------------------------------------------- 题型识别 / 判断题修正
+_INLINE_OPT = re.compile(r"(?<![A-Za-z0-9])([A-H])\s*[．.、:：]\s*")
+
+
+def parse_question_options(q):
+    """解析选项：先用 paper_export（一行一个），不行再试同一行排开的 A． B． C．"""
+    s = q or ""
+    try:
+        import paper_export as _pe
+        stem, opts = _pe.parse_options(s)
+    except Exception:
+        stem, opts = s, []
+    if opts:
+        return stem, opts
+    ms = list(_INLINE_OPT.finditer(s))
+    if len(ms) < 2:
+        return stem, []
+    labels = [m.group(1) for m in ms]
+    if labels != [chr(ord("A") + i) for i in range(len(labels))]:
+        return stem, []
+    out = []
+    for i, m in enumerate(ms):
+        end = ms[i + 1].start() if i + 1 < len(ms) else len(s)
+        txt = s[m.end():end].strip(" \t\r\n;；,，。)")
+        if not txt:
+            return stem, []
+        out.append((m.group(1), txt))
+    return s[:ms[0].start()].strip(), out
+
+_JUDGE_HEAD = re.compile(
+    r"^\s*(对|错|正确|错误|√|✓|×|✗|是|否)\s*[。．，,、;；:：\s]*(.*)$", re.S)
+_JUDGE_YES = {"对", "正确", "√", "✓", "是"}
+_JUDGE_NO = {"错", "错误", "×", "✗", "否"}
+
+
+def _judge_word(w):
+    return "对" if w in _JUDGE_YES else "错"
+
+
+def guess_qtype(question, ans=""):
+    """返回 (类型, 选项列表)。类型：choice / judge / fill / short。"""
+    q = (question or "").strip()
+    _, opts = parse_question_options(q)
+    try:
+        opts = _sane_options(opts, ans)
+    except Exception:
+        pass
+    if opts:
+        return "choice", opts
+    a = (ans or "").strip()
+    if _JUDGE_HEAD.match(a) and len(a) <= 40:
+        return "judge", []
+    if "判断" in q[:30] or q.rstrip().endswith(("（）", "()", "( )", "（ ）")):
+        return "judge", []
+    if ("填空" in q[:30]) or ("____" in q) or ("＿＿" in q):
+        return "fill", []
+    return "short", []
+
+
+def normalize_judge(ans, tail, question=""):
+    """判断题：模型常把解析写进答案里（如「答案：对。因为…」或干脆整段解释）。
+
+    这里把真正的"对/错"留下来，其余内容挪到解析区，避免解析显示在答案位置上。
+    """
+    a = (ans or "").strip()
+    t = (tail or "").strip()
+    qt, _ = guess_qtype(question, a)
+    if qt != "judge":
+        return a, t
+    m = _JUDGE_HEAD.match(a)
+    if m:
+        head = _judge_word(m.group(1))
+        rest = m.group(2).strip()
+        if rest:
+            t = (rest + ("\n\n" + t if t else "")).strip()
+        return head, t
+    return a, t
+
+
+
 class Stepper(QWidget):
     """现代步进器：− [数值] +，替掉 QSpinBox 那两个老式上下小箭头。"""
 
@@ -721,6 +801,8 @@ class AnswerOverlay(QWidget):
         full = getattr(self, "_full", "") or ""
 
         ans, tail = split_qa(full)
+        # 判断题：解析被写进答案里时，把多出来的解释挪到解析区
+        ans, tail = normalize_judge(ans, tail, getattr(self.host, "last_question", "") or "")
 
         # 从题干里解析选项（A．xxx B．xxx）
         opts = []
@@ -829,7 +911,137 @@ class AnswerOverlay(QWidget):
         self.foot.setText("已复制到剪贴板")
 
     # ---------------- 纠错
+    def _fix_payload(self):
+        """给纠错页的数据：题干 / 题型 / 选项 / 当前答案 / 现有解析。"""
+        q = (getattr(self.host, "last_question", "") or "").strip()
+        ans, tail = split_qa(getattr(self, "_full", "") or "")
+        qt, opts = guess_qtype(q, ans)
+        ans, tail = normalize_judge(ans, tail, q)
+        stem = q
+        if opts:
+            try:
+                stem = parse_question_options(q)[0] or q
+            except Exception:
+                stem = q
+        letter = ""
+        try:
+            import re as _re
+            mm = _re.match(r"^\s*([A-Ha-h])\b", ans)
+            if mm:
+                letter = mm.group(1).upper()
+        except Exception:
+            pass
+        names = {"choice": "选择题", "judge": "判断题", "fill": "填空题", "short": "简答题"}
+        return {
+            "stem": stem,
+            "full": q,
+            "type": qt,
+            "typeName": names.get(qt, "题目"),
+            "options": [{"label": k, "text": t} for k, t in (opts or [])],
+            "answer": letter if qt == "choice" else ans,
+            "analysis": tail,
+        }
+
+    @safe_slot
     def do_fix(self):
+        import json as _json
+        try:
+            from urllib.parse import unquote as _unquote
+        except Exception:
+            from urllib import unquote as _unquote
+
+        payload = self._fix_payload()
+        page = os.path.join(getattr(web_view, "WEB_DIR", ""), "pc_fix.html")
+        if not (web_view.web_available() and os.path.exists(page)):
+            return self._do_fix_text()          # 没有 WebEngine 时退回旧版
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("纠错")
+        dlg.resize(800, 740)
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(0, 0, 0, 0)
+        view = web_view.make_fix_view(payload, dlg)
+        lay.addWidget(view, 1)
+
+        def send_js(js):
+            try:
+                view.page().runJavaScript(js)
+            except Exception:
+                pass
+
+        def on_url(url):
+            try:
+                s = url.toString()
+            except Exception:
+                return
+            if "#klfix-cancel" in s:
+                dlg.reject()
+                return
+            if "#klfix-save:" not in s and "#klfix-ai:" not in s:
+                return
+            body = s.split("#klfix-", 1)[1]
+            kind, _, raw = body.partition(":")
+            try:
+                data = _json.loads(_unquote(raw))
+            except Exception:
+                return
+            if kind == "save":
+                ans = (data.get("answer") or "").strip()
+                ana = (data.get("analysis") or "").strip()
+                qtext = (data.get("stem") or "").strip() if data.get("editable") else ""
+                if not ans:
+                    return
+                txt = "答案：" + ans + (("\n解析：" + ana) if ana else "")
+                self.set_text(txt)
+                try:
+                    self.host.apply_correction(txt, question=qtext or None)
+                except TypeError:
+                    self.host.apply_correction(txt)
+                except Exception:
+                    pass
+                dlg.accept()
+                return
+            if kind == "ai":
+                self._fix_ai(data, send_js)
+
+        view.urlChanged.connect(on_url)
+        dlg.exec_()
+
+    def _fix_ai(self, data, send_js):
+        """根据修改后的题干 + 正确答案重新生成解析（后台线程）。"""
+        import json as _json
+        host = self.host
+
+        class Expl(QThread):
+            done = pyqtSignal(str)
+            fail = pyqtSignal(str)
+
+            def __init__(self, cfg, q, a):
+                super().__init__()
+                self.cfg, self.q, self.a = cfg, q, a
+
+            def run(self):
+                try:
+                    client = ocr_ai.AiClient(self.cfg)
+                    txt = client.explain(self.q, self.a)
+                    self.done.emit(txt or "")
+                except Exception as e:
+                    self.fail.emit("%s: %s" % (type(e).__name__, e))
+
+        self._fai = Expl(host.cfg, data.get("full") or data.get("stem") or "",
+                         data.get("answer") or "")
+        self._fai.done.connect(lambda t: send_js("window.klSetAnalysis && klSetAnalysis(%s)"
+                                                 % _json.dumps(t, ensure_ascii=False)))
+
+        def bad(msg):
+            host.add_log("重新解析失败：" + msg)
+            send_js("window.klAiFailed && klAiFailed(%s)" % _json.dumps("生成失败，看日志"))
+
+        self._fai.fail.connect(bad)
+        self._fai.start()
+
+    def _do_fix_text(self):
+        """旧版兼容：纯文本框改全文。"""
         dlg = QDialog(self)
         dlg.setWindowTitle("纠错")
         dlg.resize(600, 400)
@@ -5704,9 +5916,14 @@ class MainWindow(QWidget):
             pass
         trace("answer done")
 
-    def apply_correction(self, text):
-        """把用户改好的答案覆盖进题库 + 记一条历史。"""
-        q = (self.last_question or "").strip()
+    def apply_correction(self, text, question=None):
+        """把用户改好的答案覆盖进题库 + 记一条历史。
+
+        question 不为空时（填空题/简答题改过题干）用新题干入库，并记到 last_question。
+        """
+        q = (question or self.last_question or "").strip()
+        if question and question.strip():
+            self.last_question = question.strip()
         try:
             if q:
                 qbank.save(q, text)
