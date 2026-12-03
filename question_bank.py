@@ -249,6 +249,36 @@ def delete(qid):
         return False
 
 
+def norm_of(qid):
+    """取某条的同步 key（norm）。删前先取，用于写删除墓碑。"""
+    try:
+        with _conn() as c:
+            row = c.execute("SELECT norm FROM questions WHERE id=?", (qid,)).fetchone()
+        return (row["norm"] or "") if row else ""
+    except Exception:
+        return ""
+
+
+def all_norms():
+    try:
+        with _conn() as c:
+            return [r["norm"] for r in c.execute("SELECT norm FROM questions")]
+    except Exception:
+        return []
+
+
+def delete_by_norm(norm):
+    """按同步 key 删除（云端墓碑落地时用）。"""
+    if not norm:
+        return False
+    try:
+        with _conn() as c:
+            cur = c.execute("DELETE FROM questions WHERE norm=?", (norm,))
+            return (cur.rowcount or 0) > 0
+    except Exception:
+        return False
+
+
 # ---------------------------------------------------------------- 跨端同步
 def export_sync(limit=5000):
     """导出给云同步用的最小字段（key 用 norm，天然去重）。"""
@@ -370,13 +400,23 @@ def _parse_block(block):
     b = (block or "").strip()
     if not b:
         return None
-    m = re.search(r"答\s*案\s*[:：]", b)
+    m = re.search(r"(?:参\s*考\s*)?答\s*案\s*[:：]", b)
     if not m:
         return None
     q = b[:m.start()].strip()
     rest = b[m.end():].strip()
     q = re.sub(r"^#{1,6}\s*", "", q, flags=re.M)
     q = re.sub(r"^\*\*(.+?)\*\*\s*$", r"\1", q, flags=re.M).strip()
+    # 去掉夹在题目前的章节标题（如「一、选择题」），否则会粘在第一道题上
+    q = re.sub(r"^[一二三四五六七八九十]+、[^\n]*(选择|判断|填空|简答|计算|论述|名词解释)[^\n]*\n?", "", q, flags=re.M).strip()
+    # 文件标题 / 无编号的小标题也一并剔掉，直到遇到「1. / 1、」这样的题号行
+    _lines = [x for x in q.split("\n")]
+    for _i, _x in enumerate(_lines):
+        if re.match(r"^\d+\s*[.、)）]", _x.strip()):
+            if _i > 0:
+                _lines = _lines[_i:]
+            break
+    q = "\n".join(_lines).strip()
     mm = re.search(r"解\s*析\s*[:：]", rest)
     if mm:
         ans = rest[:mm.start()].strip()
@@ -443,6 +483,81 @@ def import_json(path):
             if save(q, body, source="import"):
                 ok += 1
     return True, ok
+
+
+# ---------------------------------------------------------------- 只解析、不入库（「从文件新建试卷」用）
+def _read_text(path):
+    return open(path, "r", encoding="utf-8-sig", errors="replace").read()
+
+
+def _md_txt_items(path):
+    """Markdown / 纯文本 → 题目列表（不写库）。"""
+    txt = _read_text(path)
+    blocks, cur = [], []
+    for ln in txt.replace("\r", "").split("\n"):
+        st = ln.strip()
+        if _Q_START.match(st) and cur and any("答案" in x for x in cur):
+            blocks.append("\n".join(cur))
+            cur = [ln]
+        else:
+            cur.append(ln)
+    if cur:
+        blocks.append("\n".join(cur))
+    out = []
+    for b in blocks:
+        r = _parse_block(b)
+        if not r:
+            continue
+        q, ans, sol = r
+        out.append({"q_text": q, "answer": ans, "solution": sol, "source": "file"})
+    return out
+
+
+def _csv_items(path):
+    import csv
+    out = []
+    with open(path, "r", encoding="utf-8-sig", newline="") as f:
+        for row in csv.DictReader(f):
+            q = row.get("题目") or row.get("question") or ""
+            a = row.get("答案") or row.get("answer") or ""
+            s = row.get("解析") or row.get("solution") or ""
+            if q and (a or s):
+                out.append({"q_text": str(q).strip(), "answer": str(a).strip(),
+                            "solution": str(s).strip(), "source": "file"})
+    return out
+
+
+def _json_items(path):
+    import json
+    data = json.load(open(path, "r", encoding="utf-8-sig"))
+    if isinstance(data, dict):
+        data = data.get("items") or data.get("questions") or []
+    out = []
+    if not isinstance(data, list):
+        return out
+    for row in data:
+        if not isinstance(row, dict):
+            continue
+        q = row.get("q") or row.get("question") or row.get("q_text") or ""
+        a = row.get("a") or row.get("answer") or ""
+        sol = row.get("solution") or row.get("explain") or ""
+        if q and (a or sol):
+            out.append({"q_text": str(q).strip(), "answer": str(a).strip(),
+                        "solution": str(sol).strip(), "source": "file"})
+    return out
+
+
+def parse_any(path):
+    """只解析文件，不写入题库。返回 (ok, items | 错误信息)。"""
+    try:
+        ext = os.path.splitext(path)[1].lower()
+        if ext == ".csv":
+            return True, _csv_items(path)
+        if ext == ".json":
+            return True, _json_items(path)
+        return True, _md_txt_items(path)
+    except Exception as e:
+        return False, str(e)
 
 
 def import_any(path):

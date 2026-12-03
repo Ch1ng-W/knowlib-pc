@@ -46,6 +46,8 @@ aside{flex:0 0 244px;width:244px;position:sticky;top:64px;align-self:flex-start}
 .opt.no{border-color:var(--no);background:var(--nobg)}
 .opt .mark{margin-left:auto;font-size:13px;font-weight:700}
 .opt.ok .mark{color:var(--ok)} .opt.no .mark{color:var(--no)}
+.opt.miss{border-style:dashed;border-color:var(--ok);opacity:.7}
+.opts.multi .opt .k{display:inline-flex;align-items:center;justify-content:center;width:1.45em;height:1.45em;border:1px solid var(--line);border-radius:6px}
 textarea.draft{width:100%;min-height:90px;margin-top:14px;border:1px solid var(--line);border-radius:12px;
   background:var(--bg);color:var(--fg);padding:12px 14px;font:inherit;font-size:15px;resize:vertical}
 .ansbox{margin-top:14px;border-top:1px dashed var(--line);padding-top:14px;display:none}
@@ -68,6 +70,9 @@ textarea.draft{width:100%;min-height:90px;margin-top:14px;border:1px solid var(-
 aside .card{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:15px;
   box-shadow:var(--shadow)}
 aside h3{margin:0 0 11px;font-size:13.5px;color:var(--fg2);font-weight:600}
+.ggrp{margin-bottom:14px}
+.ggrp:last-child{margin-bottom:0}
+.gsec{font-size:12.5px;color:var(--fg2);margin:0 0 8px;font-weight:600}
 .grid{display:grid;grid-template-columns:repeat(5,1fr);gap:8px}
 .gbtn{aspect-ratio:1/1;border:1px solid var(--line);border-radius:10px;background:transparent;
   color:var(--fg2);font-size:13px;font-weight:600;cursor:pointer;font-family:inherit;transition:.12s}
@@ -158,6 +163,16 @@ function optsOf(q){
   }
   return o;
 }
+function normChoice(s){
+  return String(s == null ? '' : s).toUpperCase().replace(/[^A-H]/g,'').split('').sort().join('');
+}
+function isMulti(q){
+  if(!q) return false;
+  var t = String(q.type || '').toLowerCase();
+  if(q.multi === true || t === 'multi') return true;
+  if(t !== 'choice') return false;
+  return String(q.answer || '').toUpperCase().replace(/[^A-H]/g,'').length > 1;
+}
 function correctKey(q){
   var a = String(q.answer || '').trim(), t = String(q.type || '').toLowerCase();
   if(t === 'judge'){
@@ -165,8 +180,15 @@ function correctKey(q){
     if(/^(错|错误|×|x|X|F|f|false|False|否|0)$/.test(a)) return '错';
     return '';
   }
+  if(isMulti(q)) return normChoice(a);
   var m = a.match(/^\s*([A-Ha-h])/);
   return m ? m[1].toUpperCase() : '';
+}
+function isRight(q, k){
+  var right = correctKey(q);
+  if(!right) return false;
+  if(isMulti(q)) return normChoice(k) !== '' && normChoice(k) === normChoice(right);
+  return k === right;
 }
 
 function answerHTML(q){
@@ -181,11 +203,12 @@ function render(){
   var q = QS[cur];
   var opts = optsOf(q);
   var h = '';
-  h += '<div class="qhead"><span class="chip">' + esc(q.typeName || q.type || '题目') + '</span>';
+  var mSel = isMulti(q);
+  h += '<div class="qhead"><span class="chip">' + esc(mSel ? '多选题' : (q.typeName || q.type || '题目')) + '</span>';
   h += '<span class="qno">第 ' + (cur + 1) + ' / ' + QS.length + ' 题 · ' + (Number(q.score) || 0) + ' 分</span></div>';
   h += '<div class="stem">' + md(q.stem) + '</div>';
   if(opts.length){
-    h += '<div class="opts">' + opts.map(function(o){
+    h += '<div class="opts' + (mSel ? ' multi' : '') + '">' + opts.map(function(o){
       var k = String(o.label || '').toUpperCase();
       return '<div class="opt" data-k="' + esc(k) + '"><span class="k">' + esc(k) + '.</span>'
            + '<span class="tx">' + md(o.text) + '</span><span class="mark"></span></div>';
@@ -226,20 +249,31 @@ function render(){
 
 function paintPicked(){
   var q = QS[cur], right = correctKey(q), k = picked[cur];
+  var multi = isMulti(q);
+  var sel = String(k == null ? '' : k);
+  var has = k != null && String(k) !== '';
   document.querySelectorAll('#stage .opt').forEach(function(el){
-    el.classList.remove('picked','ok','no');
+    el.classList.remove('picked','ok','no','miss');
     var kk = el.getAttribute('data-k'), mark = el.querySelector('.mark');
     if(mark) mark.textContent = '';
-    if(k != null && kk === k) el.classList.add('picked');
-    if(right && k != null){
-      if(kk === right){ el.classList.add('ok'); if(mark) mark.textContent = '✓'; }
-      else if(kk === k){ el.classList.add('no'); if(mark) mark.textContent = '✕'; }
+    var isPicked = multi ? (sel.indexOf(kk) >= 0) : (has && kk === k);
+    var isRightOne = right ? (multi ? (right.indexOf(kk) >= 0) : (kk === right)) : false;
+    if(isPicked) el.classList.add('picked');
+    if(right && has){
+      if(isRightOne){ el.classList.add('ok'); if(mark) mark.textContent = '✓'; if(multi && !isPicked) el.classList.add('miss'); }
+      else if(isPicked){ el.classList.add('no'); if(mark) mark.textContent = '✕'; }
     }
   });
 }
 
 function pick(k){
-  picked[cur] = k;
+  var q0 = QS[cur];
+  if(isMulti(q0)){
+    var cur0 = String(picked[cur] == null ? '' : picked[cur]);
+    picked[cur] = normChoice(cur0.indexOf(k) >= 0 ? cur0.replace(k,'') : (cur0 + k));
+  }else{
+    picked[cur] = k;
+  }
   paintPicked();
   if(correctKey(QS[cur])){
     var b = document.getElementById('ansbox');
@@ -257,16 +291,35 @@ function go(n){
 
 function state(n){
   var q = QS[n], right = correctKey(q), k = picked[n];
-  if(k != null && right) return (k === right) ? 'right' : 'wrong';
-  if(k != null || shown[n]) return 'done';
+  var has = k != null && String(k) !== '';
+  if(has && right) return isRight(q, k) ? 'right' : 'wrong';
+  if(has || shown[n]) return 'done';
   return '';
 }
 
+function groupName(q){
+  if(isMulti(q)) return '多选题';
+  if(String(q.type || '').toLowerCase() === 'choice') return '单选题';
+  return q.typeName || q.type || '题目';
+}
+function gridGroups(){
+  var g = [], map = {};
+  QS.forEach(function(q, n){
+    var key = String(q.type || '') + (isMulti(q) ? '_m' : '');
+    if(!map[key]){ map[key] = { name: groupName(q), items: [] }; g.push(map[key]); }
+    map[key].items.push(n);
+  });
+  return g;
+}
 function refreshGrid(){
   var grid = document.getElementById('grid');
-  grid.innerHTML = QS.map(function(q, n){
-    var st = state(n);
-    return '<button class="gbtn ' + st + (n === cur ? ' cur' : '') + '" data-jump="' + n + '">' + (n+1) + '</button>';
+  grid.innerHTML = gridGroups().map(function(gr){
+    var btns = gr.items.map(function(n){
+      var st = state(n);
+      return '<button class="gbtn ' + st + (n === cur ? ' cur' : '') + '" data-jump="' + n + '">' + (n+1) + '</button>';
+    }).join('');
+    return '<div class="ggrp"><div class="gsec">' + esc(gr.name) + '（' + gr.items.length + '）</div>'
+      + '<div class="grid">' + btns + '</div></div>';
   }).join('');
   grid.querySelectorAll('[data-jump]').forEach(function(b){
     b.onclick = function(){ go(Number(b.getAttribute('data-jump'))); };

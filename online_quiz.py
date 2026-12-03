@@ -190,6 +190,21 @@ def share(doc, author="", code="", timeout=25):
     return j.get("short") or (BASE + "/s/" + str(j.get("code") or ""))
 
 
+def dash(code, key, timeout=15):
+    """拉试卷后台数据（/api/dash）。返回 dict；失败给 {ok:False,message}。"""
+    import json as _json
+    import urllib.parse as _up
+    import urllib.request as _ur
+    u = BASE + "/api/dash?code=%s&key=%s" % (_up.quote(code or ""), _up.quote(key or ""))
+    try:
+        with _ur.urlopen(u, timeout=timeout) as r:
+            return _json.loads(r.read().decode("utf-8", "replace"))
+    except Exception as e:
+        if getattr(e, "code", None) == 403:
+            return {"ok": False, "message": "key"}
+        return {"ok": False, "message": str(e) or e.__class__.__name__}
+
+
 def claim_owner(code, key, timeout=15):
     """给试卷认领作者密钥（第一次调用生效，后面只校验）。"""
     payload = json.dumps({"code": code, "key": key}).encode("utf-8")

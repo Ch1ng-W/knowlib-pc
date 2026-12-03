@@ -94,6 +94,80 @@ def tomb_path():
     return os.path.join(os.path.dirname(config_store.config_path()), "deleted_hist.json")
 
 
+def qtomb_path():
+    """题库删除墓碑：{norm: 删除时间ms}（题库同步 key 就是 norm）"""
+    return os.path.join(os.path.dirname(config_store.config_path()), "deleted_q.json")
+
+
+def load_qtombs():
+    p = qtomb_path()
+    if not os.path.exists(p):
+        return {}
+    try:
+        with open(p, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_qtombs(d):
+    try:
+        p = qtomb_path()
+        tmp = p + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False)
+        os.replace(tmp, p)
+        return True
+    except Exception:
+        return False
+
+
+def mark_q_deleted(norms):
+    """本地删题后调用：记墓碑，下次同步把删除带到云端（否则会被拉回来）。"""
+    norms = [str(x) for x in (norms or []) if x]
+    if not norms:
+        return 0
+    t = prune_tombs(load_qtombs())
+    now = int(time.time() * 1000)
+    for n in norms:
+        t[n] = now
+    save_qtombs(t)
+    return len(norms)
+
+
+def _filter_deleted(items, tombs):
+    """云端还有、但本地已经删过的题，不再合并回来。"""
+    out = []
+    for it in (items or []):
+        k = str(it.get("k") or "")
+        t = int(it.get("t") or 0)
+        if k and int(tombs.get(k) or 0) >= t:
+            continue
+        out.append(it)
+    return out
+
+
+def apply_remote_q_deletes(qd, local_tombs=None):
+    """把云端题库墓碑落到本地，并把墓碑合并到本地（避免自己再拉回来）。返回删了几条。"""
+    local_tombs = dict(local_tombs or {})
+    n = 0
+    changed = False
+    for it in (qd or []):
+        k = str(it.get("k") or "")
+        if not k:
+            continue
+        ts = int(it.get("t") or 0)
+        if ts >= int(local_tombs.get(k) or 0):
+            local_tombs[k] = ts
+            changed = True
+        if qbank.delete_by_norm(k):
+            n += 1
+    if changed:
+        save_qtombs(local_tombs)
+    return n
+
+
 def load_tombs():
     """{历史id: 删除时间ms}"""
     p = tomb_path()
@@ -231,6 +305,39 @@ def _device_info():
 
 
 # ---------------------------------------------------------------- 同步
+def sync_local_wins(cfg=None):
+    """以本地题库为准：云端有、本地没有的题 → 全部写墓碑（相当于删掉），再同步。
+
+    用于「本地清理干净了，但云端每次都把旧数据推回来」的情况。
+    """
+    cfg = cfg or config_store.load()
+    code = (cfg.get("sync_code") or "").strip()
+    key = (cfg.get("sync_key") or "").strip()
+    if not code or not key:
+        return {"ok": False, "msg": "还没设置同步码"}
+    st, remote = _req("GET", "/api/sync?code=%s&key=%s" % (code, key))
+    if st == 403:
+        return {"ok": False, "msg": "同步密钥不对"}
+    if st != 200 or not remote.get("ok"):
+        return {"ok": False, "msg": remote.get("message") or "拉取失败（%s）" % st}
+    local = set(qbank.all_norms())
+    tombs = prune_tombs(load_qtombs())
+    now = int(time.time() * 1000)
+    marked = 0
+    for it in (remote.get("q") or []):
+        k = str(it.get("k") or "")
+        if k and k not in local:
+            tombs[k] = now
+            marked += 1
+    if marked:
+        save_qtombs(tombs)
+    r = sync_now(cfg)
+    r["marked"] = marked
+    if r.get("ok"):
+        r["msg"] = "已按本地题库为准：清掉云端 %d 道多余题目；%s" % (marked, r.get("msg") or "")
+    return r
+
+
 def sync_now(cfg=None):
     """双向同步一次。返回 dict(ok, added, updated, hist_added, sent, msg)。"""
     cfg = cfg or config_store.load()
@@ -246,7 +353,7 @@ def sync_now(cfg=None):
         papers.append({"code": c, "title": info.get("title") or "", "t": int(info.get("t") or 0),
                        "key": info.get("key") or ""})
 
-    # 墓碑：本地删过的历史，也要推给云端（否则别的设备会把它们拉回来）
+    # 墓碑：本地删过的历史 / 题库，也要推给云端（否则别的设备会把它们拉回来）
     tombs = prune_tombs(load_tombs())
     if tombs:
         save_tombs(tombs)
@@ -254,24 +361,36 @@ def sync_now(cfg=None):
     for _tid, _tt in tombs.items():
         hsend.append({"id": _tid, "t": int(_tt or 0), "del": True})
 
+    qtombs = prune_tombs(load_qtombs())
+    if qtombs:
+        save_qtombs(qtombs)
+    qsend = list(qloc)
+    for _nk, _nt in qtombs.items():
+        qsend.append({"k": _nk, "t": int(_nt or 0), "del": True})
+
     st, remote = _req("GET", "/api/sync?code=%s&key=%s" % (code, key))
     if st == 403:
         return {"ok": False, "msg": "同步密钥不对"}
     if st != 200 or not remote.get("ok"):
         return {"ok": False, "msg": remote.get("message") or "拉取失败（%s）" % st}
 
-    added, updated = qbank.apply_remote(remote.get("q") or [])
+    q_deleted = apply_remote_q_deletes(remote.get("qd"), qtombs)
+    qtombs = prune_tombs(load_qtombs())
+    q_remote = _filter_deleted(remote.get("q") or [], qtombs)
+    added, updated = qbank.apply_remote(q_remote)
     hist_deleted = apply_remote_deletes(remote.get("hd"))
 
     st2, res = _req("POST", "/api/sync", {"code": code, "key": key,
-                                          "q": qloc, "h": hsend, "p": papers,
+                                          "q": qsend, "h": hsend, "p": papers,
                                           "device": _device_info()})
     if st2 == 403:
         return {"ok": False, "msg": "同步密钥不对"}
     if st2 != 200 or not res.get("ok"):
         return {"ok": False, "msg": res.get("message") or "上传失败（%s）" % st2}
 
-    added2, updated2 = qbank.apply_remote(res.get("q") or [])
+    q_deleted += apply_remote_q_deletes(res.get("qd"), qtombs)
+    qtombs = prune_tombs(load_qtombs())
+    added2, updated2 = qbank.apply_remote(_filter_deleted(res.get("q") or [], qtombs))
     hist_added = merge_history(res.get("h") or [])
     hist_deleted += apply_remote_deletes(res.get("hd"))
 
@@ -303,6 +422,8 @@ def sync_now(cfg=None):
         "devices": list((res.get("dev") or {}).values()),
         "sent": len(qloc),
         "total": len(res.get("q") or []),
+        "q_deleted": q_deleted,
         "msg": ("同步完成：新增 %d、更新 %d、历史 +%d" % (added + added2, updated + updated2, hist_added)
-                + (("、删除 %d" % hist_deleted) if hist_deleted else "")),
+                + (("、历史删除 %d" % hist_deleted) if hist_deleted else "")
+                + (("、题库删除 %d" % q_deleted) if q_deleted else "")),
     }

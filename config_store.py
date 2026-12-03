@@ -1,4 +1,4 @@
-"""配置存取：数据统一放 %APPDATA%\\Knowlib（升级/卸载都不丢），便携模式可放 exe 同目录。
+﻿"""配置存取：数据统一放 %APPDATA%\\Knowlib（升级/卸载都不丢），便携模式可放 exe 同目录。
 
 迁移规则（首次运行新版本时自动执行，只复制不删除）：
   exe 同目录 / %APPDATA%\\XiaoTuanSouTi  →  %APPDATA%\\Knowlib
@@ -12,7 +12,7 @@ import sys
 APP_NAME = "XiaoTuanSouTi"      # 旧目录名，仅用于迁移
 BRAND = "Knowlib"               # 新数据目录名
 REG_NAME = "Knowlib"            # 开机自启的注册表项名
-APP_VERSION = "1.7.13"
+APP_VERSION = "1.7.19"
 
 DATA_FILES = ("config.json", "bank.db", "history.jsonl")
 
@@ -95,7 +95,7 @@ DEFAULTS = {
     "overlay_answer_color": "#7ee787",
     "overlay_text_color": "#d5dae3",
     "overlay_opacity": 96,
-    "auto_save_bank": True,
+    "auto_save_bank": False,
     "vision_model": "",
     "vision_mode": "auto",
     "region": {"left": 100, "top": 100, "width": 900, "height": 420},
@@ -105,7 +105,8 @@ DEFAULTS = {
         "2. 不要复述题干：禁止把原题抄一遍，也禁止写“题目：…”“根据题意…”“本题考查…”这类开头，直接从答案开始。\n"
         "3. 可以用简洁的 Markdown 排版（分段、编号或要点列表），让步骤清晰；但别堆砌无意义的标题和客套话。\n"
         "4. 数学公式用 LaTeX：行内用 $...$，独立成行的公式用 $$...$$。\n"
-        "5. 除非用户追问，不展开多种解法。"
+        "5. 除非用户追问，不展开多种解法。\n"
+        "6. 解析里用 **粗体** 标出 1~2 处最关键的词或结论（如易错点、关键公式的用途）；不要整句加粗，也不要在 $...$ 公式内部加 **。"
     ),
 }
 
@@ -404,6 +405,11 @@ def set_autostart(on):
         return True, "ok"
     except Exception as e:
         return False, str(e)
+
+
+
+
+
 
 
 

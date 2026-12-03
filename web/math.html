@@ -45,6 +45,19 @@
   }
   .lab{color:var(--fg2);font-size:11px;margin:8px 0 4px;font-weight:600}
   .meta{color:var(--fg2);font-size:12px}
+  /* 一屏多题：逐题卡片 */
+  .qa{margin:0;padding:9px 0 2px;border-top:1px solid var(--line)}
+  .qa:first-child{border-top:none;padding-top:2px}
+  .qa .qh{display:flex;align-items:center;gap:7px;margin:0 0 5px}
+  .qa .no{display:inline-flex;align-items:center;justify-content:center;
+    min-width:20px;height:20px;padding:0 6px;border-radius:10px;
+    background:rgba(255,255,255,.10);color:var(--fg2);
+    font-size:11px;font-weight:700;line-height:1;font-variant-numeric:tabular-nums}
+  .qa .qtag{color:var(--fg2);font-size:10.5px;font-weight:600;letter-spacing:.4px}
+  .qa .ans{font-weight:800;line-height:1.45;word-break:break-word;margin:0 0 2px}
+  .qa .anl{color:var(--fg2);font-size:10.5px;font-weight:600;margin:6px 0 2px;letter-spacing:.4px}
+  .qa .ana{opacity:.94}
+  .qa .ana .md p{margin:3px 0}
   .opt{padding:2px 0;word-break:break-word}
   .opt .k{font-weight:600}
   .opt .mark{font-weight:700}
@@ -205,6 +218,19 @@
     if(k === 'lab') return '<div class="lab" style="color:' + (b.color || 'var(--fg2)') + '">' + esc(v) + '</div>';
     if(k === 'meta') return '<div class="meta">' + esc(v) + '</div>';
     if(k === 'html') return v;
+    if(k === 'qa'){
+      var n = b.no || 0, tot = b.total || 0;
+      var tag = '第 ' + n + ' 题' + (tot > 1 ? ' / 共 ' + tot + ' 题' : '');
+      var h = '<div class="qa"><div class="qh"><span class="no">' + n
+            + '</span><span class="qtag">' + tag + '</span></div>';
+      var ansSt = 'color:' + (b.ok || 'var(--ok)') + ';font-size:' + (b.ansSize || 18) + 'px;';
+      h += '<div class="ans" style="' + ansSt + '">' + md(b.ans == null ? '' : b.ans) + '</div>';
+      if(b.ana){
+        h += '<div class="anl">解析</div><div class="ana" style="font-size:'
+           + (b.size || 13) + 'px">' + md(b.ana) + '</div>';
+      }
+      return h + '</div>';
+    }
     if(k === 'opts'){
       var rows = [];
       var items = b.items || [];

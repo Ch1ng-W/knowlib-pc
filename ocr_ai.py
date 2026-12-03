@@ -1,4 +1,5 @@
 """OCR + AI：RapidOCR 本地识别，OpenAI 兼容接口流式作答。"""
+import re
 import time
 from typing import Callable, Optional
 
@@ -16,6 +17,29 @@ SYSTEM_PROMPT = (
     "3. 回答顺序固定为：① 第一行必须是答案本身，格式固定为“答案：…”——选择题写成“答案：X 选项原文”（如“答案：B 下降的直线”，选项原文尽量短，方便核对）；填空题按顺序写出每个空的答案、用“、”分隔；判断题写“对”或“错”；简答题/计算题写结论或最终结果；② 接着给简要解析（1~2 句，讲清为什么）；③ 最后给分步骤解析。**严禁复述、重写或引用题干**（不要出现“题目：…”“根据题意…”或把原题抄一遍）；\n"
     "4. 用简洁中文回答。"
 )
+
+# 一屏多题：OCR 把整页吃进来时，让模型逐题作答（不合并），答案窗才好拆卡片。
+_MULTI_HINT = (
+    "\n\n—— 多题模式 ——\n"
+    "这一屏里有多道题。请逐题作答，每道题固定两行：先「答案：」，再「解析：」，"
+    "题号沿用原题号，不要合并成一段，也不要漏题：\n"
+    "1. 答案：…\n"
+    "解析：…\n"
+    "2. 答案：…\n"
+    "解析：…\n"
+)
+
+
+_MULTI_NUM = re.compile(r"(?m)^\s*(?:第\s*)?\d{1,2}\s*[.、．)）]\s*\S")
+_MULTI_BLANK = re.compile(r"[（(]\s*[)）]")
+
+
+def looks_like_multi(text):
+    """粗判一屏里是不是有多道题：独立题号 ≥ 2，或空括号 ≥ 2。"""
+    t = text or ""
+    if len(_MULTI_NUM.findall(t)) >= 2:
+        return True
+    return len(_MULTI_BLANK.findall(t)) >= 2
 
 
 class OcrEngine:
@@ -210,7 +234,10 @@ class AiClient:
             kw = dict(
                 model=cfg.get("vision_model") or cfg.get("model"),
                 messages=[
-                    {"role": "system", "content": "你是严谨的解题助手。直接看图片里的题目作答。"},
+                    {"role": "system", "content": (
+                        "你是严谨的解题助手。直接看图片里的题目作答。"
+                        "若图中有多道题，请按题号逐题作答，每题先写「答案：」再写「解析：」，"
+                        "不要合并成一段。")},
                     {"role": "user", "content": [
                         {"type": "text", "text": prompt},
                         {"type": "image_url", "image_url": {"url": data_url}},
@@ -258,6 +285,10 @@ class AiClient:
         """流式求解。返回 (完整文本, 秒)。"""
         cfg = self.cfg
         prompt = (cfg.get("prompt") or "").strip() + "\n\n—— 识别到的题目文字 ——\n" + question_text
+        multi = looks_like_multi(question_text)
+        if multi:
+            prompt = (cfg.get("prompt") or "").strip() + _MULTI_HINT \
+                + "\n\n—— 识别到的题目文字 ——\n" + question_text
         t0 = time.time()
         try:
             c = self._client()
@@ -268,7 +299,8 @@ class AiClient:
                     {"role": "user", "content": prompt},
                 ],
                 temperature=float(cfg.get("temperature", 0.2)),
-                max_tokens=int(cfg.get("max_tokens", 900)),
+                max_tokens=max(int(cfg.get("max_tokens", 900)), 1600) if multi
+                else int(cfg.get("max_tokens", 900)),
                 stream=True,
             )
             try:

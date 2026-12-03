@@ -8,3 +8,5 @@ history.jsonl
 .venv/
 installer/
 *.exe
+
+*.bak*

@@ -385,6 +385,77 @@ def split_qa(full):
     return _answer_text(ans), _trim_marks(tail)
 
 
+_LEAD_NUM = re.compile(r"(?:^|\n)\s*(?:第\s*)?(\d{1,2})\s*[.、．)）题]\s*$")
+
+
+def split_qa_multi(full):
+    """一屏多题：把模型输出拆成逐题的 {items:[{no,ans,ana}], shared}。
+
+    只有在真的识别出 ≥2 段「答案：」时才认定是多题（返回 dict），
+    否则返回 None，调用方继续走原来的单题路径。
+    解析尾巴上常挂着下一题的「2.」/「第2题」，切下来当题号用。
+    """
+    s = (full or "").replace("\r\n", "\n").replace("\r", "\n")
+    marks = []
+    for m in _LBL_ANS.finditer(s):
+        marks.append((m.start(), m.end(), "a"))
+    for m in _LBL_JX.finditer(s):
+        marks.append((m.start(), m.end(), "j"))
+    marks.sort()
+    starts = [i for i, (p, e, k) in enumerate(marks) if k == "a"]
+    if not starts:
+        return None
+
+    items = []
+    pending = 0
+    for n, idx in enumerate(starts):
+        _p0, e0, _k = marks[idx]
+        p1 = marks[starts[n + 1]][0] if n + 1 < len(starts) else len(s)
+        body = s[e0:p1]
+        mj = _LBL_JX.search(body)
+        if mj:
+            ans, ana = body[:mj.start()], body[mj.end():]
+        else:
+            ans, ana = body, ""
+        ans = _answer_text(ans)
+        ana = _trim_marks(ana)
+        no = pending
+        pending = 0
+        mn = _LEAD_NUM.search(ana)
+        if mn:
+            # 尾部的「2.」/「第2题」是下一题的编号，不是本题的
+            pending = int(mn.group(1))
+            ana = ana[:mn.start()].rstrip()
+        if not (ans or ana):
+            continue
+        items.append({"no": no, "ans": ans, "ana": ana})
+
+    if not items:
+        return None
+
+    # 「答案：1.B 2.C 3.A」——模型把多道题合并到一行，再拆开
+    expanded = []
+    shared_parts = []
+    for it in items:
+        found = re.findall(
+            r"(\d{1,2})\s*[.、．)）]\s*([A-H]|对|错)(?![A-Za-z])", it["ans"] or "")
+        if len(found) >= 2:
+            for k, v in found:
+                expanded.append({"no": int(k), "ans": v, "ana": ""})
+            if it["ana"]:
+                shared_parts.append(it["ana"])
+        else:
+            expanded.append(it)
+
+    if len(expanded) < 2:
+        return None
+    items = expanded
+    for i, it in enumerate(items):
+        if not it["no"]:
+            it["no"] = i + 1
+    return {"items": items, "shared": "\n\n".join(shared_parts)}
+
+
 # ---------------------------------------------------------------- 题型识别 / 判断题修正
 _INLINE_OPT = re.compile(r"(?<![A-Za-z0-9])([A-H])\s*[．.、:：]\s*")
 
@@ -761,6 +832,8 @@ class AnswerOverlay(QWidget):
     @safe_slot
     def set_text(self, text):
         self._full = text or ""
+        self._multi = None
+        self._multi_shared = ""
         self._rt.stop()
         self._render_now()
 
@@ -782,10 +855,11 @@ class AnswerOverlay(QWidget):
             return
         if int(getattr(self, "_height", 0) or 0) >= 180:
             return
+        cap = 460 if getattr(self, "_multi", None) else 380
 
         def got(h):
             try:
-                nh = max(64, min(380, int(h or 0) + 2))
+                nh = max(64, min(cap, int(h or 0) + 2))
                 self.body.setMinimumHeight(nh)
                 self.body.setMaximumHeight(nh)
                 self.adjustSize()
@@ -794,11 +868,77 @@ class AnswerOverlay(QWidget):
 
         web_view.math_height(self.body, got)
 
+    def _render_multi(self, mf):
+        """多题卡片：每题一块（序号 + 答案 + 解析），不再把几道题糊成一坨。"""
+        import html as _html
+
+        items = mf.get("items") or []
+        shared = (mf.get("shared") or "").strip()
+        total = len(items)
+        self._multi = items
+        self._multi_shared = shared
+        self._display_ans = ""
+        self._display_tail = ""
+        asize = max(15, min(21, int(getattr(self, "_afont", 34) * 0.55)))
+
+        self.answer.hide()
+        self.part_label.hide()
+
+        if self._use_web:
+            blocks = []
+            for it in items:
+                blocks.append({
+                    "k": "qa", "no": it["no"], "total": total,
+                    "ans": it["ans"] or "…", "ana": it["ana"],
+                    "color": self._tcolor, "ok": self._acolor,
+                    "size": self._font, "ansSize": asize,
+                })
+            if shared:
+                blocks.append({"k": "lab", "v": "解析"})
+                blocks.append({"k": "md", "v": shared})
+            web_view.math_render(self.body, {
+                "blocks": blocks,
+                "fg": self._tcolor, "muted": "#7f8896",
+                "accent": self._tcolor, "ok": self._acolor,
+                "line": "rgba(255,255,255,0.12)",
+                "size": self._font, "bg": "transparent", "padding": 0,
+            })
+            self._fit_body()
+            return
+
+        parts = []
+        for it in items:
+            tag = ("第 %d 题 / 共 %d 题" % (it["no"], total)) if total > 1 else ""
+            if tag:
+                parts.append('<div style="margin:10px 0 2px;color:#7f8896;'
+                             'font-size:11px">%s</div>' % tag)
+            parts.append('<div style="color:%s;font-weight:800;font-size:%dpx;'
+                         'padding:4px 0">%s</div>'
+                         % (self._acolor, asize, _html.escape(it["ans"] or "…")))
+            if it["ana"]:
+                parts.append(md_render.to_html(it["ana"], color=self._tcolor,
+                                               font_size=self._font))
+        if shared:
+            parts.append('<div style="color:#7f8896;font-size:11px;margin-top:8px">'
+                         '解析</div>')
+            parts.append(md_render.to_html(shared, color=self._tcolor,
+                                           font_size=self._font))
+        self.body.setHtml("".join(parts))
+        self.body.verticalScrollBar().setValue(0)
+
     @safe_slot
     def _render_now(self):
         import re as _re
         import html as _html
         full = getattr(self, "_full", "") or ""
+
+        # 一屏多题：拆成逐题卡片（答案 / 解析各自归位）
+        mf = split_qa_multi(full)
+        if mf:
+            self._render_multi(mf)
+            return
+        self._multi = None
+        self._multi_shared = ""
 
         ans, tail = split_qa(full)
         # 判断题：解析被写进答案里时，把多出来的解释挪到解析区
@@ -896,6 +1036,20 @@ class AnswerOverlay(QWidget):
         self.body.verticalScrollBar().setValue(0)
 
     def copy_text(self):
+        items = getattr(self, "_multi", None)
+        if items:
+            lines = []
+            for it in items:
+                lines.append("%d. 答案：%s" % (it["no"], it["ans"]))
+                if it["ana"]:
+                    lines.append("解析：" + it["ana"])
+                lines.append("")
+            if getattr(self, "_multi_shared", ""):
+                lines.append("解析：" + self._multi_shared)
+            QApplication.clipboard().setText("\n".join(lines).strip())
+            self.foot.setText("已复制到剪贴板（%d 题）" % len(items))
+            return
+
         ans = (getattr(self, "_display_ans", "") or self.answer.text() or "").strip()
         plain = ""
         if not self._use_web:
@@ -1087,10 +1241,6 @@ class AnswerOverlay(QWidget):
                 self.host.on_overlay_moved(self.pos())
             except Exception:
                 pass
-
-    def place_default(self):
-        scr = QApplication.primaryScreen().availableGeometry()
-        self.move(scr.right() - self.width() - 24, scr.top() + 90)
 
     def overlaps(self, region=None):
         """答案窗是否与监控区域相交（None / 无区域 = 一律当作要隐藏）。"""
@@ -2370,12 +2520,6 @@ class HistoryPage(QWidget):
         b.clicked.connect(slot)
         return b
 
-    def toggle_fold(self):
-        self._collapsed = not self._collapsed
-        self.list.setFixedWidth(self.FOLD_W if self._collapsed else self.LIST_W)
-        self.btn_fold.setText("▶ 展开" if self._collapsed else "◀ 收起")
-        self._relabel()
-
     def _relabel(self):
         for i in range(self.list.count()):
             it = self.list.item(i)
@@ -3375,11 +3519,30 @@ class _DashPanel(QWidget):
         self.btn = QPushButton("刷新")
         self.btn.clicked.connect(self.reload)
         row.addWidget(self.btn)
+        self.btn_add = QPushButton("＋ 添加试卷…")
+        self.btn_add.setToolTip("用「试卷短码 + 作者密钥」把别人的试卷加进列表，之后就能一直看它的后台")
+        self.btn_add.clicked.connect(self.add_paper)
+        row.addWidget(self.btn_add)
+        self.btn_del = QPushButton("移除")
+        self.btn_del.setToolTip("只从本列表移除，不会删服务器上的试卷")
+        self.btn_del.clicked.connect(self.remove_paper)
+        row.addWidget(self.btn_del)
         self.chk = QCheckBox("自动刷新（20 秒）")
         self.chk.setChecked(True)
         self.chk.toggled.connect(self._toggle)
         row.addWidget(self.chk)
         v.addLayout(row)
+
+        krow = QHBoxLayout()
+        self.kvlbl = QLabel("")
+        self.kvlbl.setObjectName("sub")
+        self.kvlbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        krow.addWidget(self.kvlbl, 1)
+        self.btn_copykey = QPushButton("复制密钥")
+        self.btn_copykey.setToolTip("复制当前试卷的短码链接和作者密钥（给别人/记下来都用得上）")
+        self.btn_copykey.clicked.connect(self.copy_key)
+        krow.addWidget(self.btn_copykey)
+        v.addLayout(krow)
 
         self.lbl = QLabel("选一份试卷看数据")
         self.lbl.setObjectName("sub")
@@ -3398,7 +3561,7 @@ class _DashPanel(QWidget):
         self.pick.clear()
         papers = dict(config_store.load().get("papers") or {})
         if not papers:
-            self.pick.addItem("（还没有发布过在线试卷）", "")
+            self.pick.addItem("（还没有发布过在线试卷，点右边「＋ 添加试卷…」）", "")
         else:
             rows = sorted(papers.items(), key=lambda kv: kv[1].get("t", 0), reverse=True)
             for code, info in rows:
@@ -3413,7 +3576,79 @@ class _DashPanel(QWidget):
         if not data:
             return
         self.code, self.key = data[0], data[1]
+        try:
+            self.kvlbl.setText("短码：%s　作者密钥：%s" % (self.code, self.key or "（无）"))
+        except Exception:
+            pass
         self.reload()
+
+    def copy_key(self):
+        if not self.code:
+            return
+        QApplication.clipboard().setText(
+            "https://knowlib.fun/s/%s\n作者密钥：%s" % (self.code, self.key))
+        self.lbl.setText("已复制：短码 + 作者密钥")
+
+    def add_paper(self):
+        """手动添加一份别人的试卷后台：短码/链接 + 作者密钥。"""
+        from PyQt5.QtWidgets import QInputDialog, QMessageBox
+        txt, ok = QInputDialog.getText(
+            self, "添加试卷后台",
+            "粘贴试卷链接或短码（例：https://knowlib.fun/s/abcd123 或 abcd123）：")
+        if not ok or not (txt or "").strip():
+            return
+        code = online_quiz.code_from(txt.strip()) or txt.strip().lower()
+        key, ok2 = QInputDialog.getText(
+            self, "作者密钥",
+            "输入这份试卷的「作者密钥」（8 位，发卷/认领时生成的）：")
+        if not ok2:
+            return
+        key = (key or "").strip()
+        if not code or len(key) < 4:
+            QMessageBox.warning(self, "添加失败", "短码和作者密钥都要填。")
+            return
+        self.lbl.setText("正在校验…")
+        QApplication.processEvents()
+        j = online_quiz.dash(code, key)
+        if not j.get("ok"):
+            msg = j.get("message") or "添加失败"
+            if msg == "key":
+                msg = "作者密钥不对"
+            elif msg == "no doc":
+                msg = "找不到这份试卷（短码错了？）"
+            self.lbl.setText("添加失败：" + str(msg))
+            QMessageBox.warning(self, "添加失败", str(msg))
+            return
+        cfg = config_store.load()
+        papers = dict(cfg.get("papers") or {})
+        papers[code] = {"key": key, "title": j.get("title") or "", "t": int(time.time())}
+        cfg["papers"] = papers
+        config_store.save(cfg)
+        self._reload_papers()
+        for i in range(self.pick.count()):
+            d = self.pick.itemData(i)
+            if d and d[0] == code:
+                self.pick.setCurrentIndex(i)
+                self._on_pick(i)
+                break
+        self.lbl.setText("已添加：《%s》（%s）" % (j.get("title") or "未命名", code))
+
+    def remove_paper(self):
+        """从本列表移除（不删服务器上的试卷）。"""
+        if not self.code:
+            return
+        from PyQt5.QtWidgets import QMessageBox
+        if QMessageBox.question(self, "移除试卷",
+                                "只从列表移除「%s」，服务器上的试卷不会删。继续？" % self.code) != QMessageBox.Yes:
+            return
+        cfg = config_store.load()
+        papers = dict(cfg.get("papers") or {})
+        papers.pop(self.code, None)
+        cfg["papers"] = papers
+        config_store.save(cfg)
+        self.code = ""
+        self.key = ""
+        self._reload_papers()
 
     def _toggle(self, on):
         if on:
@@ -3492,12 +3727,14 @@ class PaperHubPage(QWidget):
     """试卷主页面：在线试卷 / 历史试卷 / 试卷后台 / 组卷。"""
 
     TABS = (("online", "在线试卷"), ("hist", "历史试卷"),
-            ("dash", "试卷后台"), ("compose", "组卷"))
+            ("dash", "试卷后台"), ("compose", "新建试卷"))
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("paperPage")
         self.setStyleSheet("")
+        # 从文件载入（不入题库）的题目，只在本次「新建试卷」里用
+        self._file_items = []
         self._c = theme_colors(getattr(parent, "theme", LIGHT))
         self._parent = parent
 
@@ -3549,6 +3786,23 @@ class PaperHubPage(QWidget):
         vc = QVBoxLayout(self.pane_compose)
         vc.setContentsMargins(0, 0, 0, 0)
         vc.setSpacing(8)
+        # 显眼的「从文件新建」入口（哥哥之前一直找不到）
+        frow = QHBoxLayout()
+        self.btn_from_file = QPushButton("📂 从文件新建试卷（md / csv / txt / json）")
+        self.btn_from_file.setObjectName("primary")
+        self.btn_from_file.setCursor(Qt.PointingHandCursor)
+        self.btn_from_file.clicked.connect(self.load_from_file)
+        self.btn_drop_file = QPushButton("✕ 清除文件导入")
+        self.btn_drop_file.setCursor(Qt.PointingHandCursor)
+        self.btn_drop_file.clicked.connect(self.clear_file_items)
+        frow.addWidget(self.btn_from_file, 1)
+        frow.addWidget(self.btn_drop_file)
+        vc.addLayout(frow)
+        tip = QLabel("两种做法：① 点上面按钮导入一份试卷文件（不会写进题库）；"
+                     "② 或在下面题库里勾题。选好后点右下角「导出」或「在线分享链接」。")
+        tip.setObjectName("sub")
+        tip.setWordWrap(True)
+        vc.addWidget(tip)
         top = QHBoxLayout()
         top.addWidget(QLabel("试卷标题"))
         self.paper_title = QLineEdit()
@@ -3609,7 +3863,7 @@ class PaperHubPage(QWidget):
         self.hist.clear()
         papers = dict(config_store.load().get("papers") or {})
         if not papers:
-            it = QListWidgetItem("还没有发布过在线试卷（去「组卷」发一份）")
+            it = QListWidgetItem("还没有发布过在线试卷（去「新建试卷」做一份）")
             it.setFlags(Qt.NoItemFlags)
             self.hist.addItem(it)
             return
@@ -3646,9 +3900,53 @@ class PaperHubPage(QWidget):
             QApplication.clipboard().setText(online_quiz.BASE + "/s/" + code)
             self.hist.setToolTip("已复制")
 
-    # ---------- 组卷
+    # ---------- 新建试卷 / 组卷
+    def load_from_file(self):
+        """从 md / csv / txt / json 新建一份试卷（只解析，不进题库）。"""
+        from PyQt5.QtWidgets import QFileDialog
+        p, _ = QFileDialog.getOpenFileName(
+            self, "从文件新建试卷", "",
+            "试卷文件 (*.md *.markdown *.txt *.csv *.json);;"
+            "Markdown (*.md *.markdown);;文本 (*.txt);;CSV (*.csv);;JSON (*.json)")
+        if not p:
+            return
+        ok, res = qbank.parse_any(p)
+        if not ok:
+            self.compose_stat.setText("解析失败：%s" % res)
+            return
+        items = list(res)
+        if not items:
+            self.compose_stat.setText("没解析出题目：需要每道题带「答案：」（可选「解析：」）")
+            return
+        self._file_items = items
+        if not (self.paper_title.text() or "").strip():
+            self.paper_title.setText(os.path.splitext(os.path.basename(p))[0])
+        self.reload_bank()
+        self.compose_stat.setText("已从文件载入 %d 题（未入库，已默认勾选）→ 导出或在线分享" % len(items))
+
+    def clear_file_items(self):
+        self._file_items = []
+        self.reload_bank()
+        self.compose_stat.setText("已清除文件导入（题库题目不受影响）")
+
     def reload_bank(self):
         self.qlist.clear()
+        n_file = len(self._file_items)
+        if n_file:
+            head = QListWidgetItem("📄 来自文件（%d 题 · 不入库）" % n_file)
+            head.setFlags(Qt.NoItemFlags)
+            self.qlist.addItem(head)
+            for it in self._file_items:
+                q1 = " ".join((it.get("q_text") or "").split())[:44] or "（无题目）"
+                item = QListWidgetItem("　" + q1)
+                item.setData(Qt.UserRole, it)
+                item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+                item.setCheckState(Qt.Checked)
+                self.qlist.addItem(item)
+            if qbank.items(limit=1):
+                sep = QListWidgetItem("── 以下是题库里的题目 ──")
+                sep.setFlags(Qt.NoItemFlags)
+                self.qlist.addItem(sep)
         for it in qbank.items(limit=800):
             q1 = " ".join((it["q_text"] or "").split())[:44] or "（无题目）"
             item = QListWidgetItem(q1)
@@ -3656,11 +3954,12 @@ class PaperHubPage(QWidget):
             item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
             item.setCheckState(Qt.Unchecked)
             self.qlist.addItem(item)
-        if self.qlist.count() == 0:
-            it = QListWidgetItem("题库是空的，先去搜几道题")
+        n_bank = len(qbank.items(limit=800))
+        if n_file == 0 and n_bank == 0:
+            it = QListWidgetItem("题库是空的：点上面「从文件新建试卷」导入一份，或先去搜几道题")
             it.setFlags(Qt.NoItemFlags)
             self.qlist.addItem(it)
-        self.compose_stat.setText("共 %d 题" % self.qlist.count())
+        self.compose_stat.setText("文件 %d 题 + 题库 %d 题（勾选后导出/分享）" % (n_file, n_bank))
 
     def _check_all(self, on):
         for i in range(self.qlist.count()):
@@ -3816,6 +4115,14 @@ class BankPage(QWidget):
         self.btn_close.clicked.connect(self._go_back)
         self.btn_close.setVisible(False)
 
+        self.btn_bold = QPushButton("✨ 解析加粗")
+        self.btn_bold.setToolTip("给勾选的题（不勾=全部）的解析自动加粗重点：只抓「故/因此/即」结论句和「必须/不能/只能」")
+        self.btn_bold.clicked.connect(self.bold_selected)
+
+        self.btn_local_win = QPushButton("☁️ 以本地为准")
+        self.btn_local_win.setToolTip("本地删干净了，但云端每次都把旧题推回来？点这个：把云端多出来的题标记删除（以后不会再回来）")
+        self.btn_local_win.clicked.connect(self.local_wins)
+
         self.chk_answer = QCheckBox("导出含答案与解析")
         self.chk_answer.setStyleSheet("QCheckBox{color:#98a2b3;}")
 
@@ -3827,14 +4134,15 @@ class BankPage(QWidget):
             (self.btn_del, 0, 2), (self.btn_sel, 0, 3),
             (self.btn_export_menu, 1, 0), (self.btn_paper, 1, 1),
             (self.btn_import, 1, 2), (self.btn_clear, 1, 3),
-            (self.btn_close, 2, 3),
+            (self.btn_local_win, 2, 0), (self.btn_bold, 2, 3),
+            (self.btn_close, 2, 4),
         ]
         for b, r, col in cells:
             b.setCursor(Qt.PointingHandCursor)
             b.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Fixed)
             b.setMinimumWidth(b.fontMetrics().horizontalAdvance(b.text()) + 30)
             tools.addWidget(b, r, col)
-        tools.addWidget(self.chk_answer, 2, 0, 1, 3)
+        tools.addWidget(self.chk_answer, 2, 1, 1, 2)
         tools.setColumnStretch(4, 1)
         right.addLayout(tools)
         body.addLayout(right, 1)
@@ -3963,15 +4271,6 @@ class BankPage(QWidget):
     def new_question(self):
         EditQuestionDialog(self, item=None, on_saved=self.reload).exec_()
 
-    def copy_current(self):
-        row = self.list.currentRow()
-        if row < 0:
-            return
-        it = self.list.item(row).data(Qt.UserRole) or {}
-        QApplication.clipboard().setText(
-            f"答案：{it.get('answer','')}\n解析：{it.get('solution','')}")
-        self.stat.setText("已复制✓")
-
     def delete_current(self):
         row = self.list.currentRow()
         if row < 0:
@@ -3979,7 +4278,13 @@ class BankPage(QWidget):
         it = self.list.item(row).data(Qt.UserRole) or {}
         if not ask_yes(self, "删除这条", "删掉这条题目？不可恢复。", ok_text="删除"):
             return
+        _norm = qbank.norm_of(it.get("id"))
         qbank.delete(it.get("id"))
+        try:
+            import cloud_sync as _cs
+            _cs.mark_q_deleted([_norm])          # 写墓碑，否则云端同步会把它找回来
+        except Exception:
+            pass
         self.reload()
 
     def export_csv(self):
@@ -4044,10 +4349,52 @@ class BankPage(QWidget):
         except Exception as e:
             self.stat.setText(f"导出失败：{type(e).__name__}: {e}")
 
+    def bold_selected(self):
+        """把勾选题目（没勾就全部）的解析重点自动加粗。"""
+        from bold_analysis import bolden
+        items = self._checked_items()
+        if not items:
+            if not ask_yes(self, "解析加粗", "没有勾选题目，要对题库里全部题目加粗吗？", ok_text="全部加粗"):
+                return
+            items = qbank.items(limit=5000)
+        n = 0
+        for it in items:
+            old = (it.get("solution") or "").strip()
+            new = bolden(old)
+            if new != old:
+                qbank.update(it.get("id"), it.get("q_text") or "", it.get("answer") or "",
+                             new, it.get("qtype") or "")
+                n += 1
+        self.reload()
+        self.stat.setText("已加粗 %d / %d 条解析（其余不需要改）" % (n, len(items)))
+
+    def local_wins(self):
+        """以本地题库为准：把云端多出来的题标记删除，再同步一次。"""
+        if not ask_yes(self, "以本地为准",
+                       "会把云端「本地没有的题目」全部标记删除，之后不会再被同步回来。\n"
+                       "本地题库保持不动，确定继续？", ok_text="确定"):
+            return
+        self.stat.setText("正在按本地题库校准云端…")
+        QApplication.processEvents()
+        try:
+            import cloud_sync as _cs
+            r = _cs.sync_local_wins()
+        except Exception as e:
+            self.stat.setText("校准失败：%s" % e)
+            return
+        self.stat.setText(r.get("msg") or ("完成：清掉云端 %d 道" % r.get("marked", 0)))
+        self.reload()
+
     def clear_all(self):
         if not ask_yes(self, "清空题库", "确定删除全部题目？不可恢复。"):
             return
+        _norms = qbank.all_norms()
         qbank.clear()
+        try:
+            import cloud_sync as _cs
+            _cs.mark_q_deleted(_norms)           # 写墓碑，否则云端同步会把它们找回来
+        except Exception:
+            pass
         self.reload()
 
     def _items_to_doc(self, items, title):
@@ -4467,84 +4814,6 @@ class ScanWorker(QObject):
 
 
 # ---------------------------------------------------------------- 主窗口
-class TitleBar(QWidget):
-    """无边框窗口的自绘标题栏：拖动 / 设置 / 最小化 / 关闭（收托盘）。"""
-
-    def __init__(self, win):
-        super().__init__(win)
-        self._win = win
-        self._drag = None
-        self.setFixedHeight(48)
-
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(16, 0, 10, 0)
-        lay.setSpacing(8)
-
-        logo = QLabel()
-        logo.setFixedSize(26, 26)
-        logo.setAlignment(Qt.AlignCenter)
-        pm = QPixmap(resource_path("logo.png"))
-        if pm.isNull():
-            logo.setText("K")
-            logo.setStyleSheet(
-                "background:qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #5b9dff,stop:1 #7b61ff);"
-                "border-radius:8px;color:#ffffff;font-weight:800;font-size:13px;")
-        else:
-            logo.setPixmap(pm.scaled(26, 26, Qt.KeepAspectRatio, Qt.SmoothTransformation))
-            logo.setStyleSheet("background:transparent;")
-        lay.addWidget(logo)
-
-        name = QLabel(APP_TITLE)
-        name.setStyleSheet("color:#eef1f6;font-size:13px;font-weight:600;letter-spacing:.4px;")
-        lay.addWidget(name)
-
-        ver = QLabel(f"v{config_store.APP_VERSION}")
-        ver.setStyleSheet("color:#8a93a3;background:rgba(255,255,255,10);"
-                          "border-radius:9px;padding:2px 8px;font-size:10px;")
-        lay.addWidget(ver)
-        lay.addStretch(1)
-
-        self.btn_settings = QPushButton("⚙  设置")
-        self.btn_settings.setObjectName("ghost")
-        self.btn_settings.setCursor(Qt.PointingHandCursor)
-        self.btn_settings.clicked.connect(win.open_settings)
-        lay.addWidget(self.btn_settings)
-
-        self.btn_update = QPushButton("更新")
-        self.btn_update.setObjectName("updatebtn")
-        self.btn_update.setCursor(Qt.PointingHandCursor)
-        self.btn_update.setVisible(False)
-        self.btn_update.clicked.connect(win.start_update)
-        lay.addWidget(self.btn_update)
-
-        self.btn_min = QPushButton("—")
-        self.btn_min.setObjectName("winbtn")
-        self.btn_min.setFixedSize(34, 30)
-        self.btn_min.setCursor(Qt.PointingHandCursor)
-        self.btn_min.setToolTip("最小化")
-        self.btn_min.clicked.connect(win.showMinimized)
-        lay.addWidget(self.btn_min)
-
-        self.btn_close = QPushButton("✕")
-        self.btn_close.setObjectName("closebtn")
-        self.btn_close.setFixedSize(34, 30)
-        self.btn_close.setCursor(Qt.PointingHandCursor)
-        self.btn_close.setToolTip("关闭")
-        self.btn_close.clicked.connect(win.close)
-        lay.addWidget(self.btn_close)
-
-    def mousePressEvent(self, e):
-        if e.button() == Qt.LeftButton:
-            self._drag = e.globalPos() - self._win.frameGeometry().topLeft()
-
-    def mouseMoveEvent(self, e):
-        if self._drag is not None and e.buttons() & Qt.LeftButton:
-            self._win.move(e.globalPos() - self._drag)
-
-    def mouseReleaseEvent(self, e):
-        self._drag = None
-
-
 # ---------------------------------------------------------------- Win11 设置风格主题
 
 def system_is_light():
@@ -4928,7 +5197,7 @@ class MainWindow(QWidget):
         self._nav_text = {}
         self.nav_sub = {}
         _PAPER_SUB = (("online", "在线试卷"), ("hist", "历史试卷"),
-                      ("dash", "试卷后台"), ("compose", "组卷"))
+                      ("dash", "试卷后台"), ("compose", "新建试卷"))
         for key, icon, text in (("home", "\ue721", "答题"),
                                 ("online", "\ue774", "试卷"),
                                 ("history", "\ue81c", "历史记录"),
@@ -5145,9 +5414,6 @@ class MainWindow(QWidget):
     def _anim_on(self):
         return bool(self.cfg.get("animations", True))
 
-    def _win_size(self, content):
-        return (content[0] + SHADOW_MARGIN * 2, content[1] + SHADOW_MARGIN * 2)
-
     def show_page(self, name, animate=True):
         """导航切页（Win11 设置风格：即时切换，同步左侧导航高亮）。"""
         try:
@@ -5194,33 +5460,6 @@ class MainWindow(QWidget):
             QTimer.singleShot(0, self.page_history.reload)
         elif name == "bank":
             QTimer.singleShot(0, self.page_bank.reload)
-    def _resize_to(self, w, h, page=None, animate=True):
-        """窗口尺寸/位置过渡（不再锁死尺寸，用户随时可以拖边缩放）。"""
-        start = self.geometry()
-        end = self._clamped_rect(QRect(start.x(), start.y(), w, h))
-        if not animate or start.size() == end.size():
-            self.resize(end.size())
-            self.move(end.topLeft())
-            if page is not None:
-                self._fade_in(page)
-            return
-        if self._page_anim is not None:
-            self._page_anim.stop()
-        a = QPropertyAnimation(self, b"geometry", self)
-        a.setDuration(230)
-        a.setStartValue(start)
-        a.setEndValue(end)
-        a.setEasingCurve(QEasingCurve.OutCubic)
-
-        def done():
-            self._keep_on_screen()
-            if page is not None:
-                self._fade_in(page)
-
-        a.finished.connect(done)
-        self._page_anim = a
-        a.start()
-
     def _clamped_rect(self, r):
         """把矩形拉回屏幕可用区域内。"""
         scr = QApplication.primaryScreen()
