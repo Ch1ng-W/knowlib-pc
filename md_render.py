@@ -470,3 +470,136 @@ def clean_text(s, max_lines=None):
         ls = txt.split("\n")
         txt = "\n".join(ls[:max_lines])
     return txt
+
+
+# ---------------------------------------------------------------- 题目块裁剪
+import io, re
+
+_Q_URL = re.compile(r"https?://|www\.|\.cn/|\.com/|\.html")
+_Q_TITLE = re.compile(r"[×口☆←→]|－\s*全匡|安全评估|Knowlib|雨课堂|学习空间")
+_Q_SIDE = re.compile(
+    r"^(上一个|下一个)(知识点|题)|^上[一1]?-?题$|^下[一1]?-?题$|"
+    r"^第\s*\d+\s*[节章]|^第[一二三四五六七八九十]+[节章]|^项目\s*\d|"
+    r"^知识点$|^[一二三四五六七八九十\d]*个?知识点$|"
+    r"^展开.?$|^完成度|^截止时间|^(Q\s*)?搜索|^视频$|^图文$|^作业$|^题$|^[一二三]$|"
+    r"^(提交|保存|上传)(成功|失败)|^已提交$|^未提交$|^已保存$|"
+    r"^\d+\s*/\s*\d+\s*题?$|^本题得分|^得分[:：]|^\d{4}[秋春]"
+)
+_Q_STEM = re.compile(
+    r"^[\s■□●○◆◇·*\-]*[（(]?\s*\d{1,3}\s*[）).、．]\s*(?:单选|多选|判断|填空|简答|计算)?题?"
+    r"|^[\s■□●○◆◇·*\-]*(?:单选|多选|判断|填空|简答|计算)题"
+)
+_STEM_HINT = re.compile(r"[？?]|[（(]\s*[）)]|____|下列|以下|主要|属于|正确的是|错误的是")
+
+
+def _q_counts(lines):
+    c = {}
+    for ln in lines:
+        k = re.sub(r"\s+", "", ln)
+        if k:
+            c[k] = c.get(k, 0) + 1
+    return c
+
+
+def trim_question_block(s):
+    if not s:
+        return s or ""
+    lines = [l.strip() for l in (s or "").replace("\r", "").split("\n") if l.strip()]
+    if len(lines) < 3:
+        return s.strip()
+
+    counts = _q_counts(lines)
+    kept = []
+    seen_dup = set()
+    for ln in lines:
+        k = re.sub(r"\s+", "", ln)
+        if counts.get(k, 0) >= 2:
+            # 重复行：短的、或不带标点的（侧边栏标题）全丢；
+            # 带标点的长句（往往是被侧边栏重复的题干）留一份
+            prose = len(k) >= 12 and any(ch in k for ch in "，。？！,?")
+            if not prose or k in seen_dup:
+                continue
+            seen_dup.add(k)
+        if len(k) <= 2 and not re.match(r"^[A-H]$", k):
+            continue
+        if _Q_URL.search(ln):
+            continue
+        if len(k) <= 10 and _Q_TITLE.search(ln):
+            continue
+        if _Q_SIDE.match(ln):
+            continue
+        if re.search(r"(\.{2,}|…)$", ln):          # 侧边栏被截断的条目
+            continue
+        if re.match(r"^[\W_]+$", k):
+            continue
+        kept.append(ln)
+
+    if len(kept) < 2:
+        return s.strip()
+
+    st = -1
+    for i, ln in enumerate(kept):
+        if _Q_STEM.match(ln):
+            st = i
+            break
+    if st < 0:
+        for i, ln in enumerate(kept):
+            if _STEM_HINT.search(ln) and len(ln) >= 8:
+                st = i
+                break
+    if st < 0:
+        st = 0
+
+    block = kept[st:]
+    if block:
+        block[0] = re.sub(r"^[\s■□●○◆◇·*\-]+", "", block[0]).strip()
+    body = [l for l in block[1:]
+            if len(re.sub(r"\s+", "", l)) > 3
+            and not re.match(r"^[（(]?\s*\d+\s*分\s*[）)]?$", re.sub(r"\s+", "", l))]
+    if not body:
+        return s.strip()          # 只剩题号/分数 → 宁可用原文，别把题干弄丢
+    while block and len(re.sub(r"\s+", "", block[-1])) <= 2:
+        block.pop()
+    out = "\n".join(block).strip()
+    if len(re.sub(r"\s+", "", out)) < 6:
+        return s.strip()
+    return out
+
+
+
+# ---------------------------------------------------------------- 无字母选项
+_ANS_HEAD = re.compile(r"^(正确答案|答案|参考答案|解析)[:：]")
+_STEM_LIKE = re.compile(r"[？?]|[（(]\s*[）)]|下列|以下|关于|属于|哪一|哪种|哪个|主要|特征|目的")
+
+
+def split_loose_qa(s):
+    """雨课堂这类页面：选项一行一个、没有 A．B． 字母。
+
+    返回 (题干, [("A", "…"), …])；认不出来就返回 (, [])，宁可不用也不瞎猜。
+    """
+    if not s:
+        return "", []
+    lines = [l.strip() for l in (s or "").replace("\r", "").split("\n") if l.strip()]
+    if len(lines) < 3:
+        return "", []
+    st = None
+    for i, l in enumerate(lines):
+        if len(l) >= 8 and _STEM_LIKE.search(l) and not _ANS_HEAD.match(l):
+            st = i
+    if st is None:
+        return "", []
+    stem = "\n".join(lines[:st + 1])
+    opts = []
+    for l in lines[st + 1:]:
+        if _ANS_HEAD.match(l):
+            continue
+        if re.match(r"^[\s\W_]*$", l):
+            continue
+        if len(l) > 40:
+            continue
+        opts.append(l)
+        if len(opts) >= 6:
+            break
+    if len(opts) < 2:
+        return stem, []
+    return stem, [(chr(ord("A") + i), t) for i, t in enumerate(opts)]

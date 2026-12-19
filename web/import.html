@@ -1,0 +1,846 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>导入试题 · Knowlib</title>
+<link rel="icon" href="/favicon.png" />
+<style>
+  :root{ --accent:#0A84FF; --ink:#141b28; --sub:#5d6a80; --card:rgba(255,255,255,.9); --line:rgba(10,132,255,.20); --soft:rgba(10,132,255,.10); }
+  *{ box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  body{
+    margin:0; color:var(--ink); font-size:15px; line-height:1.7;
+    font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",Roboto,Arial,sans-serif;
+    background:
+      radial-gradient(1100px 620px at 6% -4%, rgba(255,205,70,.42), transparent 62%),
+      radial-gradient(1100px 640px at 102% 4%, rgba(238,120,170,.38), transparent 62%),
+      radial-gradient(1200px 720px at 30% 108%, rgba(150,105,255,.40), transparent 62%),
+      radial-gradient(900px 560px at 96% 96%, rgba(245,180,60,.34), transparent 62%),
+      linear-gradient(160deg,#e9f0ff 0%, #dfe6fb 55%, #e7e2ff 100%);
+    background-attachment:fixed; min-height:100vh;
+  }
+  .shell{ width:100%; max-width:1460px; margin:0 auto; padding:18px 22px 80px; }
+  .back{ display:inline-block; color:var(--sub); text-decoration:none; font-size:13px; margin-bottom:8px; }
+  .hero{ background:var(--card); border:1px solid var(--line); border-radius:18px; padding:14px 18px;
+         backdrop-filter:blur(12px); box-shadow:0 10px 30px rgba(20,40,90,.08); display:flex; align-items:center; gap:12px; }
+  .logo{ width:46px; height:46px; border-radius:12px; overflow:hidden; background:#fff; border:1px solid var(--line); flex:none; padding:5px; box-shadow:0 6px 16px rgba(20,40,90,.10); }
+  .logo img{ width:100%; height:100%; object-fit:contain; display:block; }
+  h1{ font-size:19px; margin:0; }
+  .tag{ color:var(--sub); font-size:12.5px; }
+  .layout{ display:grid; grid-template-columns:340px minmax(0,1fr); gap:16px; align-items:stretch; margin-top:14px; }
+  .side{ position:static; }
+  /* ③ 答题卡：钉住（超高时卡片内部滚动） */
+  .card.card-pin{ position:sticky; top:14px; max-height:calc(100vh - 28px); overflow:auto; z-index:6; }
+  .card{ background:var(--card); border:1px solid var(--line); border-radius:16px; padding:14px 16px; margin-bottom:14px;
+         backdrop-filter:blur(12px); box-shadow:0 8px 24px rgba(20,40,90,.06); }
+  .sec{ font-size:13px; font-weight:700; color:var(--sub); margin:0 0 8px; display:flex; align-items:center; gap:8px; }
+  .sec .r{ margin-left:auto; }
+  input[type=text],input[type=number]{ width:100%; border:1px solid var(--line); border-radius:11px; padding:9px 11px; font-size:14px; background:#fff; color:var(--ink); }
+  textarea{ width:100%; border:1px solid var(--line); border-radius:11px; padding:10px 11px; font-size:13px; line-height:1.6; background:#fff; color:var(--ink); resize:vertical; }
+  #md{ min-height:110px; font-family:ui-monospace,Menlo,Consolas,monospace; }
+  .row{ display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-top:10px; }
+  button{ font-family:inherit; font-size:14px; cursor:pointer; }
+  .btn{ flex:1; min-width:120px; border:none; border-radius:11px; padding:11px 14px; font-weight:700; color:#fff;
+        background:linear-gradient(135deg,#0A84FF,#5E5CE6); box-shadow:0 8px 18px rgba(10,132,255,.3); }
+  .btn.ghost{ background:#fff; color:var(--accent); border:1px solid var(--line); box-shadow:none; font-weight:600; }
+  .btn.tiny{ flex:none; min-width:auto; padding:5px 10px; font-size:12.5px; border-radius:9px; }
+  .filelbl{ display:inline-block; border:1px dashed var(--line); border-radius:11px; padding:8px 12px; color:var(--sub); font-size:12.5px; cursor:pointer; background:rgba(255,255,255,.6); }
+  .hint{ color:var(--sub); font-size:12px; }
+  .msg{ margin-top:8px; font-size:13px; min-height:1px; }
+  .msg.err{ color:#FF453A; } .msg.ok{ color:#1a9f47; }
+  .stat{ font-size:12.5px; color:var(--sub); margin:6px 0 2px; }
+  /* 答题卡 */
+  .grid{ display:grid; grid-template-columns:repeat(6,1fr); gap:.4rem; }
+  .gsec{ color:var(--sub); font-size:11.5px; margin:.5rem 0 .3rem; }
+  .gi{ border:1px solid var(--line); border-radius:.55rem; height:2rem; display:flex; align-items:center; justify-content:center;
+       background:transparent; color:var(--accent); font-size:.85rem; font-weight:600; }
+  .gi.cur{ outline:2px solid var(--accent); }
+  .cardwrap{ max-height:none; overflow:visible; padding-right:4px; }
+  .genwrap{ margin-top:8px; }
+  .cardwrap.hide .grid,.cardwrap.hide .gsec{ display:none; }
+  .linkbox{ display:flex; gap:8px; margin-top:8px; }
+  .linkbox input{ flex:1; font-size:12px; }
+  .result{ display:none; } .result.on{ display:block; }
+  .prep{ margin:10px 0 0; border:1px solid var(--line); border-radius:13px; padding:10px 14px; background:#fff; font-size:13px; display:none; }
+  .prep.ok{ border-color:rgba(52,199,89,.45); background:#F0FBF3; }
+  .prep.warn{ border-color:rgba(255,149,0,.45); background:#FFF7EC; }
+  .prep .ph{ font-weight:700; margin-bottom:4px; }
+  .prep .pt{ color:var(--sub); font-size:12.5px; margin-top:4px; }
+  .prep .pl{ margin:4px 0 0; padding-left:20px; }
+  .prep .pl li{ margin:2px 0; color:#b25000; }
+  .plistwrap{ margin-bottom:14px; }
+  .plistwrap > .sec{ padding:2px 2px 0; }
+  #plist .qcard + .qcard{ margin-top:12px; }
+  /* 题目编辑卡 */
+  .qcard{ background:#fff; border:1px solid var(--line); border-radius:13px; padding:12px 14px; margin-top:12px; box-shadow:0 4px 14px rgba(20,40,90,.05); }
+  .qcard:first-child{ margin-top:0; }
+  .qimgrow{ margin-top:8px; display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+  .qthumb{ display:inline-flex; align-items:center; gap:8px; }
+  .qthumb img{ max-height:96px; max-width:260px; border:1px solid var(--line); border-radius:8px; background:#fff; display:block; }
+  .stalehint{ margin-top:10px; padding:8px 12px; border-radius:10px; background:#FFF6DA; color:#8a6d1b; font-size:13px; border:1px solid #f0e0a8; }
+  .qhead{ display:flex; align-items:center; gap:8px; margin-bottom:8px; }
+  .qno{ font-weight:700; font-size:13px; color:var(--sub); }
+  .chip{ display:inline-block; color:var(--accent); background:var(--soft); padding:1px 9px; border-radius:8px; font-size:12px; font-weight:600; }
+  .del{ border:none; background:transparent; color:#FF453A; font-size:13px; cursor:pointer; }
+  .pts{ margin-left:auto; font-size:12.5px; color:var(--sub); font-weight:700; }
+  .flabel{ display:block; font-size:12px; color:var(--sub); margin:8px 0 3px; }
+  .opts{ display:grid; grid-template-columns:1fr; gap:6px; }
+  .optrow{ display:flex; align-items:center; gap:8px; }
+  .optrow b{ width:20px; text-align:center; color:var(--accent); }
+  .mini{ display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-top:8px; }
+  .mini label{ font-size:12.5px; color:var(--sub); }
+  select{ border:1px solid var(--line); border-radius:9px; padding:7px 9px; font-size:14px; background:#fff; color:var(--ink); }
+  details{ margin-top:6px; }
+  summary{ cursor:pointer; color:var(--accent); font-size:13px; font-weight:600; }
+  pre{ background:#0f172a0a; border:1px solid var(--line); border-radius:11px; padding:10px; overflow:auto; font-size:12px; line-height:1.5; }
+  .steps{ color:var(--sub); font-size:12.5px; margin:6px 0 0; padding-left:18px; }
+  .empty{ color:var(--sub); font-size:13.5px; text-align:center; padding:24px 0; }
+  @media (max-width: 900px){
+    .layout{ grid-template-columns:1fr; }
+    .side{ position:static; }
+    .genwrap{ position:fixed; left:0; right:0; bottom:0; margin:0; padding:10px 14px calc(10px + env(safe-area-inset-bottom));
+              background:color-mix(in srgb, #ffffff 86%, transparent); backdrop-filter:blur(14px); border-top:1px solid var(--line); z-index:30; }
+    .genwrap .btn{ width:100%; }
+  }
+
+  @media (prefers-color-scheme: dark){
+    .logo img{ filter: invert(1) brightness(1.12); }
+  }
+</style>
+<link rel="stylesheet" href="/light.css">
+</head>
+<body>
+  <div class="shell">
+    <a class="back" href="/">← 返回 Knowlib 首页</a>
+    <div class="hero">
+      <div class="logo"><img src="/logo-line.png" alt="Knowlib"></div>
+      <div>
+        <h1>导入试题 → 在线试卷</h1>
+<p style="margin:.2rem 0 0;font-size:.83rem;display:flex;flex-wrap:wrap;align-items:center;gap:8px"><a href="/inbox.html" style="color:#0A84FF;text-decoration:none">📥 我的试卷 · 纠错收件箱 →</a><span style="color:#5d6a80">本机标识：<code id="dvidText" style="background:#0A84FF1a;padding:2px 6px;border-radius:6px;font-size:12px">-</code></span><button id="dvidCopy" style="border:1px solid #0A84FF55;background:#0A84FF14;color:#0A84FF;border-radius:8px;padding:2px 8px;font-size:12px">复制</button><span style="color:#8a93a6;font-size:12px">（填到 App「我的 → 设备标识」即可互通）</span></p>
+        <div class="tag">粘贴题目 → 解析预览 → 修改 → 生成可答题网页（手机/电脑都能用，无需安装）</div>
+      </div>
+    </div>
+
+    <div class="layout">
+      <!-- 左：操作区 -->
+      <aside class="side">
+        <div class="card">
+          <div class="sec">① 试卷标题</div>
+          <input type="text" id="title" placeholder="例如：高等数学 · 期中自测（可留空）" />
+          <div class="sec" style="margin-top:12px">② 粘贴试题内容</div>
+          <textarea id="md" placeholder="## 一、选择题&#10;1. 下列说法正确的是（**C**）。&#10;A. 甲  B. 乙  C. 丙  D. 丁&#10;&#10;> ✅ **C** — 解析…&#10;&#10;## 三、判断题&#10;1. 水的沸点是 100℃（**对**）。"></textarea>
+          <div class="row">
+            <label class="filelbl">📄 选择文件(.txt/.md/.html)<input type="file" id="file" accept=".txt,.md,.html,.htm,text/plain,text/markdown,text/html" style="display:none" /></label>
+            <a class="filelbl" href="/knowlib-quiz-format.md" download="Knowlib试卷格式模板.md">📥 格式模板</a>
+          </div>
+          <div class="row">
+            <button class="btn" id="parse">解析并预览</button>
+            <button class="btn ghost" id="clear">清空</button>
+          </div>
+          <div class="msg" id="msg"></div>
+
+          <div class="sec" style="margin-top:14px">③ 图片 / PDF 转试题（AI 识别）</div>
+          <div class="row">
+            <label class="filelbl">🖼 选择图片或 PDF<input type="file" id="imgfile" accept="image/*,application/pdf" multiple style="display:none" /></label>
+            <button class="btn" id="ocrbtn">开始识别</button>
+          </div>
+          <div class="msg" id="ocrmsg"></div>
+        </div>
+
+        <div class="card card-pin">
+          <div class="sec">③ 答题卡
+            <button class="btn ghost tiny r" id="toggleCard">隐藏</button>
+          </div>
+          <div class="cardwrap" id="cardwrap">
+            <div id="cardGrid"><div class="empty" style="padding:6px 0;font-size:12.5px">解析后在这里显示题号</div></div>
+          </div>
+          <div class="stat" id="stat"></div>
+          <div class="genwrap">
+            <button class="btn" id="gen">生成在线试卷</button>
+          </div>
+          <div class="result" id="result">
+            <div id="stale" class="stalehint" style="display:none">⚠️ 内容已改动，请点下面的「生成在线试卷」重新生成链接（旧链接不含新改动）</div>
+            <div class="sec" style="margin-top:12px">✅ 已生成，复制分享：</div>
+            <label class="flabel">短链（好看，微信里也能点）</label>
+            <div class="linkbox">
+              <input type="text" id="link" readonly />
+              <button class="btn ghost tiny" id="copy">复制</button>
+            </div>
+            <div id="origwrap" style="display:none">
+            <label class="flabel">备用链接（云端不可用时使用，不含报错功能）</label>
+            <div class="linkbox">
+              <input type="text" id="link2" readonly />
+              <button class="btn ghost tiny" id="copy2">复制</button>
+            </div>
+            </div>
+            <div class="row"><button class="btn" id="open">立即答题</button></div>
+          </div>
+        </div>
+      </aside>
+
+      <!-- 右：预览 + 编辑 -->
+      <main class="main">
+        <div class="plistwrap">
+          <div class="sec">预览 & 编辑（改完再点左边「生成在线试卷」）</div>
+          <div class="prep" id="parseReport"></div>
+          <div id="plist"><div class="empty">粘贴试题后点「解析并预览」，题目会显示在这里～</div></div>
+        </div>
+        <div class="card">
+          <div class="sec">📖 格式说明</div>
+          <div class="row" style="margin-top:0">
+            <a class="filelbl" href="/knowlib-quiz-format.md" download="Knowlib试卷格式模板.md">📥 下载格式模板(.md)</a>
+            <button class="btn ghost tiny" id="demo">填入示例（可直接改）</button>
+          </div>
+          <details>
+            <summary>点开看怎么写</summary>
+            <p class="hint">按下面格式写，导入自动识别题型 / 答案 / 解析。章节用 <b>##</b> 二级标题，标题里带「选择题 / 填空题 / 判断题 / 简答题 / 计算题」即识别。</p>
+            <ul class="steps">
+              <li><b>选择题</b>：题干末尾括弧写答案 <code>（**C**）</code>；选项 <code>A. … B. … C. … D. …</code>；解析 <code>&gt; ✅ **C** — …</code></li>
+              <li><b>填空题</b>：答案写在带下划线的 span 里，或单独写 <code>**答案：** …</code></li>
+              <li><b>判断题</b>：括号写 <code>（**对**）</code> 或 <code>（**错**）</code></li>
+              <li><b>简答 / 计算题</b>：<code>### 1. 题目</code> 换行 <code>**答案：**</code> + 内容；公式用 LaTeX <code>$...$</code></li>
+              <li>题与题之间也可用 <code>---</code> 分隔。</li>
+            </ul>
+          </details>
+        </div>
+      </main>
+    </div>
+  </div>
+
+  <script src="/lz-string.js"></script>
+  <script src="/quizparse.js?v=20261215f"></script>
+  <script>
+    var $ = function (id) { return document.getElementById(id); };
+    var QS = [], lastLink = '', imgPending = -1, _dt = null, lastGenSig = '';
+    var DKEY = 'knowlib.draft.v1';
+    function curSig() {
+      if (QS.length) { try { pullEdits(); } catch (e) {} }
+      var s = ($('title').value || '') + '\n' + QS.length;
+      for (var i = 0; i < QS.length; i++) { var q = QS[i]; s += '\n' + q.type + '|' + q.stem + '|' + q.answer + '|' + q.score + '|' + ((q.img || '').length); }
+      return s;
+    }
+    function checkStale() {
+      var el = $('stale'); if (!el) { return; }
+      var on = $('result') && $('result').classList.contains('on');
+      if (on && lastGenSig && curSig() !== lastGenSig) { el.style.display = 'block'; } else { el.style.display = 'none'; }
+    }
+    function saveDraft() {
+      try { localStorage.setItem(DKEY, JSON.stringify({ t: $('title').value || '', md: $('md').value || '', qs: QS, at: Date.now() })); return; } catch (e) {}
+      try {
+        var slim = QS.map(function (q) { var c = {}; for (var k in q) { c[k] = q[k]; } c.img = ''; return c; });
+        localStorage.setItem(DKEY, JSON.stringify({ t: $('title').value || '', md: $('md').value || '', qs: slim, at: Date.now(), noimg: 1 }));
+      } catch (e2) {}
+    }
+    function loadDraft() {
+      try {
+        var d = JSON.parse(localStorage.getItem(DKEY) || 'null'); if (!d) { return; }
+        if (d.t) { $('title').value = d.t; }
+        if (d.md) { $('md').value = d.md; }
+        if (d.qs && d.qs.length) {
+          QS = d.qs; renderPreview(); renderCard();
+          setMsg('已恢复上次的编辑草稿（' + d.qs.length + ' 题' + (d.noimg ? '，图片过大未保存' : '') + '）✅', 'ok');
+        }
+      } catch (e) {}
+    }
+    var DEMO = '## 一、选择题\n1. 下列说法正确的是（**C**）。\nA. 甲  B. 乙  C. 丙  D. 丁\n\n> ✅ **C** \u2014 因为 **丙** 正确。\n\n2. 函数 $f(x)=x^2$ 在 $x=1$ 处的导数是（**B**）。\nA. 1  B. 2  C. 0  D. x\n\n## 三、判断题\n1. 标准大气压下水的沸点是 100℃（**对**）。\n\n## 四、计算题\n### 1. 求方程 $x^2-4=0$ 的解。\n**答案：**\n$x=\\pm 2$\n';
+    function setMsg(t, cls) { var m = $('msg'); m.textContent = t || ''; m.className = 'msg ' + (cls || ''); }
+
+    $('file').addEventListener('change', function (e) {
+      var f = e.target.files && e.target.files[0];
+      if (!f) { return; }
+      var r = new FileReader();
+      r.onload = function () {
+        var txt = String(r.result);
+        var isHtml = /\.html?$/i.test(f.name) || /<html|<!doctype html/i.test(txt) || txt.indexOf('var DATA') >= 0;
+        if (isHtml) {
+          var d = window.KnowlibQuiz.extractDataFromHtml(txt);
+          if (d && d.questions && d.questions.length) { loadQuizFromData(d, f.name); return; }
+        }
+        $('md').value = txt;
+        setMsg('已读入文件：' + f.name + '（可点「解析并预览」）', 'ok');
+      };
+      r.readAsText(f, 'utf-8');
+    });
+    function loadQuizFromData(d, fname) {
+      QS = (d.questions || []).map(function (q) {
+        return {
+          type: q.type,
+          stem: window.KnowlibQuiz.mdFromHtml(q.stem),
+          score: q.score || window.KnowlibQuiz.defaultScore(q.type),
+          options: (q.options || []).map(function (o) { return { label: o.label, text: window.KnowlibQuiz.mdFromHtml(o.text) }; }),
+          answer: (q.answerMd !== undefined && q.answerMd !== null) ? window.KnowlibQuiz.mdFromHtml(q.answerMd) : String(q.answer == null ? '' : q.answer),
+          analysis: window.KnowlibQuiz.mdFromHtml(q.analysis || '')
+        };
+      });
+      if (d.title) { $('title').value = d.title; }
+      $('result').classList.remove('on');
+      renderPreview(); renderCard();
+      setMsg('已从网页（HTML）提取 ' + QS.length + ' 题' + (fname ? ('：' + fname) : '') + '，可在右侧修改 ✅', 'ok');
+    }
+    $('demo').addEventListener('click', function () {
+      $('md').value = DEMO;
+      setMsg('已填入示例，可直接点「解析并预览」体验 👉', 'ok');
+    });
+    $('clear').addEventListener('click', function () {
+      $('md').value = ''; QS = []; $('plist').innerHTML = '<div class="empty">粘贴试题后点「解析并预览」，题目会显示在这里～</div>';
+      $('cardGrid').innerHTML = '<div class="empty" style="padding:6px 0;font-size:12.5px">解析后在这里显示题号</div>';
+      $('stat').textContent = ''; $('result').classList.remove('on'); setMsg('', '');
+      var _pr = $('parseReport'); if (_pr) { _pr.style.display = 'none'; _pr.innerHTML = ''; }
+    });
+    $('toggleCard').addEventListener('click', function () {
+      var w = $('cardwrap'); w.classList.toggle('hide');
+      this.textContent = w.classList.contains('hide') ? '显示' : '隐藏';
+    });
+
+    var ANSWER_LABELS = { choice: '正确答案', judge: '正确答案', blank: '参考答案', short: '参考答案', calc: '参考答案' };
+    function escAttr(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;'); }
+
+    $('parse').addEventListener('click', function () {
+      var md = $('md').value || '';
+      if (!md.trim()) { setMsg('先粘贴试题内容哦～', 'err'); return; }
+      var qs, rep = null;
+      try {
+        if (window.KnowlibQuiz.parseWithReport) {
+          var rr = window.KnowlibQuiz.parseWithReport(md); qs = rr.questions; rep = rr.report;
+        } else { qs = window.KnowlibQuiz.parse(md); }
+      } catch (err) { setMsg('解析出错：' + err.message, 'err'); return; }
+      if (!qs || qs.length === 0) { setMsg('没解析到题目，检查格式：章节用「## 一、选择题」这种，题干前要有题号。', 'err'); renderParseReport(rep); return; }
+      // 保留已插入的图（按题号对应）——重新解析不再把图冲掉
+      var oldImg = [], kept = 0;
+      try { for (var oi = 0; oi < QS.length; oi++) { oldImg.push(QS[oi].img || ''); } } catch (e) {}
+      QS = qs;
+      for (var ki = 0; ki < QS.length; ki++) { if (oldImg[ki]) { QS[ki].img = oldImg[ki]; kept++; } }
+      $('result').classList.remove('on');
+      renderPreview(); renderCard(); renderParseReport(rep);
+      setMsg('解析出 ' + qs.length + ' 题，右侧可修改 👉' + (kept ? ('（已保留 ' + kept + ' 张插图）') : ''), 'ok');
+    });
+
+    function renderParseReport(rep) {
+      var box = $('parseReport'); if (!box) return;
+      if (!rep) { box.style.display = 'none'; box.innerHTML = ''; return; }
+      var tn = window.KnowlibQuiz.typeName;
+      var keys = ['choice', 'judge', 'blank', 'short', 'calc'];
+      var parts = [];
+      for (var i = 0; i < keys.length; i++) { var n = (rep.byType && rep.byType[keys[i]]) || 0; if (n > 0) parts.push(tn(keys[i]) + ' ' + n + ' 道'); }
+      var failed = rep.failed || [];
+      box.className = 'prep' + (failed.length ? ' warn' : ' ok');
+      var h = '<div class="ph">' + (failed.length ? '⚠️' : '✅') + ' 解析结果：共识别 ' + rep.total + ' 题，成功 ' + rep.ok + ' 题' + (failed.length ? ('，未成功 ' + failed.length + ' 题') : '') + '</div>';
+      if (parts.length) h += '<div class="pt">成功明细：' + parts.join(' · ') + '</div>';
+      if (failed.length) {
+        h += '<ul class="pl">';
+        for (var j = 0; j < failed.length; j++) {
+          var f = failed[j];
+          h += '<li>第 ' + f.no + ' 题（' + f.type + '）：' + f.reason + '</li>';
+        }
+        h += '</ul>';
+      } else {
+        h += '<div class="pt">全部题目格式正常，可以直接改内容或生成链接～</div>';
+      }
+      box.innerHTML = h; box.style.display = 'block';
+    }
+
+    function renderPreview() {
+      var box = $('plist');
+      if (QS.length === 0) { box.innerHTML = '<div class="empty">没有题目了</div>'; return; }
+      var h = '';
+      for (var i = 0; i < QS.length; i++) {
+        var q = QS[i], tn = window.KnowlibQuiz.typeName(q.type);
+        h += '<div class="qcard" data-i="' + i + '">';
+        h += '<div class="qhead"><span class="qno">第 ' + (i + 1) + ' 题</span><span class="chip">' + tn + '</span>';
+        h += '<span class="pts" id="q' + i + '-pts">' + q.score + ' 分</span>';
+        h += '<button class="del" data-del="' + i + '">删除</button></div>';
+        h += '<label class="flabel">题干</label><textarea id="q' + i + '-stem" rows="2">' + escAttr(q.stem) + '</textarea>';
+        h += '<div class="qimgrow"><button type="button" class="btn ghost tiny" data-imgpick="' + i + '">🖼 ' + (q.img ? '更换图片' : '插入图片') + '</button>';
+        if (q.img) { h += '<span class="qthumb"><img src="' + escAttr(q.img) + '" alt=""><button type="button" class="del" data-imgdel="' + i + '">删除图</button></span>'; }
+        h += '</div>';
+        if (q.type === 'choice') {
+          h += '<label class="flabel">选项</label><div class="opts">';
+          for (var j = 0; j < q.options.length; j++) {
+            h += '<div class="optrow"><b>' + q.options[j].label + '</b><input type="text" id="q' + i + '-opt' + j + '" value="' + escAttr(q.options[j].text) + '" /></div>';
+          }
+          h += '</div>';
+        }
+        h += '<div class="mini"><label>' + (ANSWER_LABELS[q.type] || '参考答案') + '：</label>';
+        if (q.type === 'choice') {
+          h += '<select id="q' + i + '-ans">';
+          var labs = q.options.map(function (o) { return o.label; });
+          if (labs.indexOf(q.answer) < 0) { labs.push(q.answer); }
+          for (var a = 0; a < labs.length; a++) { h += '<option value="' + labs[a] + '"' + (labs[a] === q.answer ? ' selected' : '') + '>' + labs[a] + '</option>'; }
+          h += '</select>';
+        } else if (q.type === 'judge') {
+          var jopts = (q.judgeOpts && q.judgeOpts.length) ? q.judgeOpts : ['对', '错'];
+          h += '<select id="q' + i + '-ans">';
+          for (var jo = 0; jo < jopts.length; jo++) {
+            h += '<option value="' + jopts[jo] + '"' + (jopts[jo] === q.answer ? ' selected' : '') + '>' + jopts[jo] + '</option>';
+          }
+          h += '</select>';
+        } else {
+          h += '<input type="text" id="q' + i + '-ans" value="' + escAttr(q.answer) + '" style="max-width:240px" />';
+        }
+        h += '<label style="margin-left:4px">分值：</label><input type="number" id="q' + i + '-score" value="' + q.score + '" min="0" step="1" style="width:70px" />';
+        h += '</div>';
+        h += '<label class="flabel">解析（可空）</label><textarea id="q' + i + '-ana" rows="2">' + escAttr(q.analysis || '') + '</textarea>';
+        h += '</div>';
+      }
+      box.innerHTML = h;
+      var dels = box.querySelectorAll('.del');
+      for (var d = 0; d < dels.length; d++) {
+        dels[d].addEventListener('click', function () {
+          var idx = parseInt(this.getAttribute('data-del'), 10);
+          pullEdits(); QS.splice(idx, 1); renderPreview(); renderCard();
+        });
+      }
+      var scs = box.querySelectorAll('input[id$="-score"]');
+      for (var s2 = 0; s2 < scs.length; s2++) {
+        scs[s2].addEventListener('input', function () {
+          var pel = document.getElementById(this.id.replace('-score', '-pts'));
+          if (pel) { pel.textContent = (this.value || '0') + ' 分'; }
+        });
+      }
+      try { checkStale(); } catch (e) {}
+      try { saveDraft(); } catch (e) {}
+    }
+
+    function renderCard() {
+      var box = $('cardGrid');
+      var total = 0; for (var i = 0; i < QS.length; i++) { total += QS[i].score; }
+      $('stat').textContent = QS.length ? ('共 ' + QS.length + ' 题 · 总分 ' + total + ' 分') : '';
+      if (QS.length === 0) { box.innerHTML = '<div class="empty" style="padding:6px 0;font-size:12.5px">解析后在这里显示题号</div>'; return; }
+      var groups = []; var map = {};
+      for (var k = 0; k < QS.length; k++) {
+        var t = QS[k].type;
+        if (!map[t]) { map[t] = { name: window.KnowlibQuiz.typeName(t), items: [] }; groups.push(map[t]); }
+        map[t].items.push(k);
+      }
+      var h = '';
+      for (var g = 0; g < groups.length; g++) {
+        h += '<div class="gsec">' + groups[g].name + '（' + groups[g].items.length + '）</div><div class="grid">';
+        for (var m = 0; m < groups[g].items.length; m++) {
+          var idx = groups[g].items[m];
+          h += '<button class="gi" data-jump="' + idx + '">' + (idx + 1) + '</button>';
+        }
+        h += '</div>';
+      }
+      box.innerHTML = h;
+      var btns = box.querySelectorAll('.gi');
+      for (var b = 0; b < btns.length; b++) {
+        btns[b].addEventListener('click', function () {
+          var k2 = parseInt(this.getAttribute('data-jump'), 10);
+          var el = document.querySelector('.qcard[data-i="' + k2 + '"]');
+          if (el) { el.scrollIntoView({ behavior: 'smooth', block: 'center' }); el.style.boxShadow = '0 0 0 3px rgba(10,132,255,.45)'; setTimeout(function () { el.style.boxShadow = ''; }, 1200); }
+        });
+      }
+    }
+
+    function pullEdits() {
+      for (var i = 0; i < QS.length; i++) {
+        var q = QS[i];
+        var st = $('q' + i + '-stem'); if (st) { q.stem = st.value; }
+        if (q.type === 'choice') { for (var j = 0; j < q.options.length; j++) { var oe = $('q' + i + '-opt' + j); if (oe) { q.options[j].text = oe.value; } } }
+        var an = $('q' + i + '-ans'); if (an) { q.answer = an.value; }
+        var sc = $('q' + i + '-score'); if (sc) { var v = parseInt(sc.value, 10); q.score = (isNaN(v) || v < 0) ? window.KnowlibQuiz.defaultScore(q.type) : v; }
+        var ae = $('q' + i + '-ana'); if (ae) { q.analysis = ae.value; }
+      }
+    }
+
+    // ===== 云端托管：本地记录「我创建的试卷」（含管理码）=====
+    var MINE_KEY = 'knowlib.mine';
+    var lastCode = '';
+    function readMine() { try { return JSON.parse(localStorage.getItem(MINE_KEY) || '[]') || []; } catch (e) { return []; } }
+    function deviceId(){
+  try{
+    var k='knowlib.dvid';
+    var v=localStorage.getItem(k);
+    if(v && /^dv_[0-9a-f]{12}$/.test(v)) return v;
+    var c='0123456789abcdef', r='';
+    for(var i=0;i<12;i++) r+=c.charAt(Math.floor(Math.random()*16));
+    var id='dv_'+r;
+    localStorage.setItem(k,id);
+    return id;
+  }catch(e){ return ''; }
+}
+
+// ===== 图片 → 试题（AI 识别）=====
+var OCR_MAX_EDGE = 1600;
+var OCR_MAX_PAGES = 10;
+var ocrFiles = [];
+var ocrBusy = false;
+
+function setOcrMsg(t, cls) {
+  var m = $('ocrmsg');
+  if (!m) { return; }
+  m.textContent = t || '';
+  m.className = 'msg ' + (cls || '');
+}
+
+if ($('imgfile')) {
+  $('imgfile').addEventListener('change', function (e) {
+    ocrFiles = Array.prototype.slice.call(e.target.files || []);
+    if (ocrFiles.length === 0) { setOcrMsg('', ''); return; }
+    var pdfCount = 0;
+    for (var q = 0; q < ocrFiles.length; q++) {
+      if (ocrFiles[q].type === 'application/pdf' || /\.pdf$/i.test(ocrFiles[q].name || '')) { pdfCount++; }
+    }
+    var tip = '已选择 ' + ocrFiles.length + ' 个文件';
+    if (pdfCount > 0) { tip += '（PDF 按页计，最多 ' + OCR_MAX_PAGES + ' 页）'; }
+    tip += '，点「开始识别」（图片 4 豆/页）';
+    if (ocrFiles.length > OCR_MAX_PAGES) {
+      setOcrMsg('一次最多认 ' + OCR_MAX_PAGES + ' 页，超出的请分两批～' + tip, 'err');
+    } else {
+      setOcrMsg(tip, 'ok');
+    }
+  });
+}
+
+function readAsDataURL(file) {
+  return new Promise(function (resolve, reject) {
+    var r = new FileReader();
+    r.onload = function () { resolve(String(r.result || '')); };
+    r.onerror = function () { reject(new Error('读取文件失败')); };
+    r.readAsDataURL(file);
+  });
+}
+
+function loadImageEl(src) {
+  return new Promise(function (resolve, reject) {
+    var img = new Image();
+    img.onload = function () { resolve(img); };
+    img.onerror = function () { reject(new Error('图片解码失败')); };
+    img.src = src;
+  });
+}
+
+// 缩到长边 1600 + JPEG 0.82：体积可控，字还看得清
+async function shrinkImage(file) {
+  var url = await readAsDataURL(file);
+  var img = await loadImageEl(url);
+  var w = img.naturalWidth || img.width;
+  var h = img.naturalHeight || img.height;
+  var scale = Math.min(1, OCR_MAX_EDGE / Math.max(w, h));
+  var cw = Math.max(1, Math.round(w * scale));
+  var ch = Math.max(1, Math.round(h * scale));
+  var cv = document.createElement('canvas');
+  cv.width = cw; cv.height = ch;
+  var ctx = cv.getContext('2d');
+  ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, cw, ch);
+  ctx.drawImage(img, 0, 0, cw, ch);
+  return cv.toDataURL('image/jpeg', 0.82);
+}
+
+var OCR_SYS = '你是试卷数字化助手。你把图片中的题目转成 Knowlib 试卷 Markdown。输出格式必须严格是下面的样子（章节标题一律用 ## 开头，每条题都有序号）：\n' +
+  '## 一、选择题\n1. 题干（**C**）\nA. 甲  B. 乙  C. 丙  D. 丁\n\n' +
+  '## 二、填空题\n1. 题干，空用 <span style="border-bottom: 1px solid #333;"><b>答案</b></span> 表示\n\n' +
+  '## 三、判断题\n1. 说法（**对**）\n\n' +
+  '## 四、简答题\n### 1. 题目\n**答案：**\n内容\n\n' +
+  '## 五、计算题\n### 1. 题目\n**答案：**\n$\\because$ 推导\n$\\therefore$ 结论\n\n' +
+  '规则：只输出 Markdown，不输出解释或代码块围栏；图片里没给答案就写空括弧，严禁编造答案；看不清的字用「□」；图片里的标题即使没有 # 号，输出时也必须补成 ##。';
+
+var OCR_PROMPT = '把这一页试卷转成 Knowlib 试卷 Markdown。只输出 Markdown 本身。';
+
+// 模型偶尔会照抄图里的标题（没有 ##），补一道保险
+function normalizeOcrText(t) {
+  var out = [];
+  var lines = String(t || '').split('\n');
+  var re = /^\s*(一|二|三|四|五|六|七|八|九|十)\s*[、.．]\s*(选择题|填空题|判断题|简答题|计算题|解答题|名词解释|论述题)/;
+  for (var i = 0; i < lines.length; i++) {
+    var ln = lines[i];
+    if (re.test(ln) && ln.indexOf('##') !== 0) {
+      ln = '## ' + ln.replace(/^\s+/, '');
+    }
+    out.push(ln);
+  }
+  return out.join('\n').trim();
+}
+
+async function callVision(dataUrl, prompt) {
+  var resp = await fetch('/api/quiz/ai', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      userId: deviceId(),
+      mode: 'ask_image',
+      purpose: 'quiz_import_image',
+      systemPrompt: OCR_SYS,
+      prompt: prompt,
+      images: [dataUrl]
+    })
+  });
+  return await resp.json();
+}
+
+// ===== PDF 支持：按页渲染成图片，走同一套识别流程 =====
+function loadPdfJs() {
+  if (window.pdfjsLib) { return Promise.resolve(window.pdfjsLib); }
+  return new Promise(function (resolve, reject) {
+    var sc = document.createElement('script');
+    sc.src = '/pdfjs/pdf.min.js';
+    sc.onload = function () {
+      try {
+        window.pdfjsLib.GlobalWorkerOptions.workerSrc = '/pdfjs/pdf.worker.min.js';
+        resolve(window.pdfjsLib);
+      } catch (e) { reject(e); }
+    };
+    sc.onerror = function () { reject(new Error('pdf.js 加载失败')); };
+    document.head.appendChild(sc);
+  });
+}
+
+async function pdfToImages(file, maxPages) {
+  var lib = await loadPdfJs();
+  var buf = await file.arrayBuffer();
+  var doc = await lib.getDocument({ data: buf }).promise;
+  var n = Math.min(doc.numPages, maxPages);
+  var out = [];
+  for (var i = 1; i <= n; i++) {
+    var page = await doc.getPage(i);
+    var vp1 = page.getViewport({ scale: 1 });
+    var scale = Math.min(2.4, OCR_MAX_EDGE / vp1.width);
+    var vp = page.getViewport({ scale: scale });
+    var cv = document.createElement('canvas');
+    cv.width = Math.max(1, Math.round(vp.width));
+    cv.height = Math.max(1, Math.round(vp.height));
+    var ctx = cv.getContext('2d');
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, cv.width, cv.height);
+    await page.render({ canvasContext: ctx, viewport: vp }).promise;
+    out.push(cv.toDataURL('image/jpeg', 0.85));
+  }
+  return out;
+}
+
+if ($('ocrbtn')) {
+  $('ocrbtn').addEventListener('click', async function () {
+    if (ocrBusy) { return; }
+    if (!ocrFiles.length) { setOcrMsg('先选图片或 PDF 哦～（拍试卷也可以）', 'err'); return; }
+    ocrBusy = true;
+    $('ocrbtn').disabled = true;
+    var pages = [];
+    try {
+      // 1) 文件 → 图片（超过 3 页就截断）
+      for (var f = 0; f < ocrFiles.length && pages.length < OCR_MAX_PAGES; f++) {
+        var file = ocrFiles[f];
+        var isPdf = file.type === 'application/pdf' || /\.pdf$/i.test(file.name || '');
+        if (isPdf) {
+          setOcrMsg('正在把 PDF 转成图片…（最多前 ' + OCR_MAX_PAGES + ' 页）', '');
+          var imgs = await pdfToImages(file, OCR_MAX_PAGES - pages.length);
+          pages = pages.concat(imgs);
+        } else if ((file.type || '').indexOf('image/') === 0) {
+          setOcrMsg('正在压缩图片…', '');
+          pages.push(await shrinkImage(file));
+        } else {
+          setOcrMsg((file.name || '这个文件') + ' 不支持（只收图片和 PDF）', 'err');
+          ocrBusy = false;
+          $('ocrbtn').disabled = false;
+          return;
+        }
+      }
+      if (!pages.length) {
+        setOcrMsg('没能取出页面，换个文件试试', 'err');
+        ocrBusy = false;
+        $('ocrbtn').disabled = false;
+        return;
+      }
+      // 2) 逐页识别（两路并发，失败页记下来不影响其它页）
+      var results = new Array(pages.length);
+      var failed = [];
+      var beansOut = false;
+      for (var k = 0; k < pages.length; k += 2) {
+        var batch = [];
+        for (var q2 = k; q2 < k + 2 && q2 < pages.length; q2++) { batch.push(q2); }
+        var label = '正在识别第 ' + (k + 1) + (batch.length > 1 ? ('-' + (k + 2)) : '') + ' / ' + pages.length + ' 页…';
+        setOcrMsg(label, '');
+        var outs = await Promise.all(batch.map(function (idx) {
+          return callVision(pages[idx], OCR_PROMPT).catch(function (e) {
+            return { ok: false, message: (e && e.message) ? e.message : String(e) };
+          });
+        }));
+        for (var bi = 0; bi < batch.length; bi++) {
+          var jj = outs[bi];
+          var pidx = batch[bi];
+          if (!jj || !jj.ok) {
+            if (jj && jj.code === 'NO_BEANS') { beansOut = true; }
+            failed.push(pidx + 1);
+            continue;
+          }
+          var t = String(jj.text || '').replace(/```[a-zA-Z]*\n?/g, '').trim();
+          t = normalizeOcrText(t);
+          if (t) { results[pidx] = t; }
+        }
+        if (beansOut) { break; }
+      }
+      var parts = [];
+      for (var pi = 0; pi < results.length; pi++) { if (results[pi]) { parts.push(results[pi]); } }
+      if (beansOut) {
+        setOcrMsg('K豆不够啦：前 ' + parts.length + ' 页已导入，剩下的去答题页签到赚豆后再试～', 'err');
+        ocrBusy = false;
+        $('ocrbtn').disabled = false;
+        if (parts.length) {
+          var md0 = parts.join('\n\n');
+          $('md').value = md0;
+          try { QS = window.KnowlibQuiz.parse(md0); renderPreview(); renderCard(); } catch (e) {}
+        }
+        return;
+      }
+      var merged = parts.join('\n\n');
+      $('md').value = merged;
+      var qs = null;
+      try { qs = window.KnowlibQuiz.parse(merged); } catch (e) { qs = null; }
+      if (qs && qs.length) {
+        QS = qs;
+        $('result').classList.remove('on');
+        renderPreview();
+        renderCard();
+        setOcrMsg('识别出 ' + qs.length + ' 题 ✅' + (failed.length ? ('（第 ' + failed.join('、') + ' 页没认出来，可以单独补）') : '') + ' 右侧可逐题校对', 'ok');
+      } else {
+        setOcrMsg('认出了文字但没切成题，已放进上方文本框，手动补一下题号就行', 'err');
+      }
+    } catch (e) {
+      setOcrMsg('出错：' + (e && e.message ? e.message : e), 'err');
+    }
+    ocrBusy = false;
+    $('ocrbtn').disabled = false;
+  });
+}
+
+// 同一套试卷固定用同一个短码（同一链接），改了内容也是覆盖这一条
+function codesMap(){ try{ return JSON.parse(localStorage.getItem('knowlib.codes')||'{}'); }catch(e){ return {}; } }
+function paperKey(title, data){
+  try{
+    var o=JSON.parse(data);
+    var q0=(o.questions && o.questions[0]) ? String(o.questions[0].stem||'') : '';
+    return (title||'')+'|'+(o.questions?o.questions.length:0)+'|'+q0.slice(0,48);
+  }catch(e){ return title||''; }
+}
+function codeFor(title, data){ try{ return codesMap()[paperKey(title,data)]||''; }catch(e){ return ''; } }
+function rememberCode(title, data, code){
+  if(!code) return;
+  try{ var m=codesMap(); m[paperKey(title,data)]=code; localStorage.setItem('knowlib.codes', JSON.stringify(m)); }catch(e){}
+}
+
+function saveMine(title, code, ownerKey) {
+      try {
+        var arr = readMine();
+        for (var i = 0; i < arr.length; i++) {
+          if (arr[i].code === code) { arr[i].title = title; arr[i].ts = Date.now(); if (ownerKey) { arr[i].ownerKey = ownerKey; } localStorage.setItem(MINE_KEY, JSON.stringify(arr)); return; }
+        }
+        arr.unshift({ title: title, code: code, ownerKey: ownerKey || '', ts: Date.now() });
+        localStorage.setItem(MINE_KEY, JSON.stringify(arr.slice(0, 200)));
+      } catch (e) {}
+    }
+    $('gen').addEventListener('click', function () {
+      if (QS.length === 0) { setMsg('还没有题目（先「解析并预览」）', 'err'); return; }
+      pullEdits();
+      var total = 0; for (var i = 0; i < QS.length; i++) { total += QS[i].score; }
+      var title = ($('title').value || '').trim() || 'Knowlib 试卷';
+      var data = window.KnowlibQuiz.buildDataJson(title, QS, total);
+      var longLink = location.origin + '/q#z=' + window.LZString.compressToEncodedURIComponent(data);
+      lastLink = longLink;
+      saveHistory(title, total, longLink);
+      $('link').value = longLink;
+      $('link2').value = longLink;
+      $('result').classList.add('on');
+      setMsg('已生成 ' + QS.length + ' 题 · 总分 ' + total + ' 分 ✅', 'ok');
+      lastGenSig = curSig();
+      try{ setTimeout(function(){ $('result').scrollIntoView({ behavior:'smooth', block:'center' }); }, 80); }catch(e){}
+      // 上传云端（托管题目 + 拿管理码）→ 活链接
+      try {
+        fetch('/api/quiz/put', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ title: title, data: data, code: codeFor(title, data), owner: deviceId() }) })
+          .then(function (r) { return r.json(); })
+          .then(function (j) {
+            if (j && j.ok && j.short) {
+              lastLink = j.short; lastCode = j.dCode || '';
+              rememberCode(title, data, lastCode);
+              $('link').value = j.short; $('link2').value = j.short;
+              saveMine(title, j.dCode, j.ownerKey);
+              var _ow = document.getElementById('origwrap'); if (_ow) { _ow.style.display = 'none'; }
+              setMsg('已生成 ' + QS.length + ' 题 · 总分 ' + total + ' 分 ✅（云端链接 OK；改完再点一次会更新同一条链接）', 'ok');
+            } else {
+              var _ow2 = document.getElementById('origwrap'); if (_ow2) { _ow2.style.display = ''; }
+              setMsg('已生成 ' + QS.length + ' 题 · 总分 ' + total + ' 分 ✅（云端上传失败，用的普通链接）', 'ok');
+            }
+          })
+          .catch(function () {});
+      } catch (e) {}
+    });
+    function copyText(id) {
+      var inp = $(id); if (!inp) { return; }
+      inp.select(); inp.setSelectionRange(0, 99999);
+      try { document.execCommand('copy'); } catch (e) {}
+      if (navigator.clipboard) { navigator.clipboard.writeText(inp.value).catch(function () {}); }
+      setMsg('链接已复制 ✅', 'ok');
+    }
+    $('copy').addEventListener('click', function () { copyText('link'); });
+    $('copy2').addEventListener('click', function () { copyText('link2'); });
+    $('open').addEventListener('click', function () { if (lastLink) { location.href = lastLink; } });
+
+    // ---- 题目插图 ----
+    function downscaleImage(dataUrl, cb) {
+      var im = new Image();
+      im.onload = function () {
+        var max = 1400, w = im.width, h = im.height, sc = Math.min(1, max / Math.max(w, h));
+        if (sc >= 1 && dataUrl.length < 500000) { cb(dataUrl); return; }
+        var c = document.createElement('canvas');
+        c.width = Math.round(w * sc); c.height = Math.round(h * sc);
+        c.getContext('2d').drawImage(im, 0, 0, c.width, c.height);
+        try { cb(c.toDataURL('image/jpeg', 0.85)); } catch (e) { cb(dataUrl); }
+      };
+      im.onerror = function () { cb(dataUrl); };
+      im.src = dataUrl;
+    }
+    // 生成试卷后存一条本地历史（封面取第一张插图）
+    function saveHistory(title, total, link) {
+      if (!window.KLStore) { return; }
+      try {
+        KLStore.add({ id: Date.now().toString(36) + Math.floor(Math.random() * 1e4).toString(36),
+          at: Date.now(), title: title, count: QS.length, total: total, link: link });
+      } catch (e) {}
+    }
+    $('plist').addEventListener('click', function (e) {
+      var t = e.target;
+      var pick = t.closest ? t.closest('[data-imgpick]') : null;
+      if (pick) { imgPending = parseInt(pick.getAttribute('data-imgpick'), 10); $('imgfile').click(); return; }
+      var del = t.closest ? t.closest('[data-imgdel]') : null;
+      if (del) { var k = parseInt(del.getAttribute('data-imgdel'), 10); pullEdits(); QS[k].img = null; renderPreview(); }
+    });
+    $('imgfile').addEventListener('change', function (e) {
+      var f = e.target.files && e.target.files[0]; if (!f || imgPending < 0) { return; }
+      var idx = imgPending, rd = new FileReader();
+      rd.onload = function () {
+        downscaleImage(String(rd.result), function (url) {
+          pullEdits(); QS[idx].img = url; renderPreview();
+          setMsg('已为第 ' + (idx + 1) + ' 题插入图片 ✅', 'ok');
+        });
+      };
+      rd.readAsDataURL(f); e.target.value = '';
+    });
+
+    // 编辑时：标记过期 + 防抖存草稿
+    document.addEventListener('input', function () {
+      checkStale(); clearTimeout(_dt); _dt = setTimeout(saveDraft, 600);
+    }, true);
+    loadDraft();
+  </script>
+  <script src="/store.js"></script>
+<script src="/light.js" defer></script>
+<script>
+(function(){
+  function deviceId(){
+    try{
+      var k='knowlib.dvid', v=localStorage.getItem(k);
+      if(v && /^dv_[0-9a-f]{12}$/.test(v)) return v;
+      var c='0123456789abcdef', r='';
+      for(var i=0;i<12;i++) r+=c.charAt(Math.floor(Math.random()*16));
+      var id='dv_'+r; localStorage.setItem(k,id); return id;
+    }catch(e){ return ''; }
+  }
+  var id=deviceId();
+  var t=document.getElementById('dvidText'); if(t) t.textContent=id||'-';
+  var b=document.getElementById('dvidCopy');
+  if(b) b.onclick=function(){
+    try{ navigator.clipboard.writeText(id); b.textContent='已复制'; setTimeout(function(){ b.textContent='复制'; },1200); }catch(e){}
+  };
+})();
+</script>
+</body>
+</html>

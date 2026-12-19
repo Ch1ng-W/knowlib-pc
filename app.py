@@ -391,8 +391,8 @@ _LEAD_NUM = re.compile(r"(?:^|\n)\s*(?:第\s*)?(\d{1,2})\s*[.、．)）题]\s*$"
 def split_qa_multi(full):
     """一屏多题：把模型输出拆成逐题的 {items:[{no,ans,ana}], shared}。
 
-    只有在真的识别出 ≥2 段「答案：」时才认定是多题（返回 dict），
-    否则返回 None，调用方继续走原来的单题路径。
+    只有在真的能拆出 ≥2 题时才返回 dict，否则返回 None，
+    调用方继续走原来的单题路径。
     解析尾巴上常挂着下一题的「2.」/「第2题」，切下来当题号用。
     """
     s = (full or "").replace("\r\n", "\n").replace("\r", "\n")
@@ -471,19 +471,27 @@ def parse_question_options(q):
     if opts:
         return stem, opts
     ms = list(_INLINE_OPT.finditer(s))
-    if len(ms) < 2:
-        return stem, []
-    labels = [m.group(1) for m in ms]
-    if labels != [chr(ord("A") + i) for i in range(len(labels))]:
-        return stem, []
-    out = []
-    for i, m in enumerate(ms):
-        end = ms[i + 1].start() if i + 1 < len(ms) else len(s)
-        txt = s[m.end():end].strip(" \t\r\n;；,，。)")
-        if not txt:
-            return stem, []
-        out.append((m.group(1), txt))
-    return s[:ms[0].start()].strip(), out
+    if len(ms) >= 2:
+        labels = [m.group(1) for m in ms]
+        if labels == [chr(ord("A") + i) for i in range(len(labels))]:
+            out = []
+            for i, m in enumerate(ms):
+                end = ms[i + 1].start() if i + 1 < len(ms) else len(s)
+                txt = s[m.end():end].strip(" \t\r\n;；,，。)")
+                if not txt:
+                    return stem, []
+                out.append((m.group(1), txt))
+            return s[:ms[0].start()].strip(), out
+
+    # 雨课堂这类页面：选项一行一个、没有 A．B． 字母 → 用「题干之后的连续短行」当选项
+    try:
+        import md_render as _mr
+        _stem2, _opts2 = _mr.split_loose_qa(s)
+        if len(_opts2) >= 2:
+            return _stem2 or stem, _opts2
+    except Exception:
+        pass
+    return stem, []
 
 _JUDGE_HEAD = re.compile(
     r"^\s*(对|错|正确|错误|√|✓|×|✗|是|否)\s*[。．，,、;；:：\s]*(.*)$", re.S)
@@ -586,7 +594,7 @@ class Stepper(QWidget):
 _OPT_UI_NOISE = re.compile(
     r"(判断题|选择题|填空题|简答题|计算题|答题卡|交卷|报错|导出|全选|查看|编辑|删除|"
     r"复制|分享|收藏|纠错|加入题库|上一题|下一题|提交|取消|确定|剩余|倒计时|"
-    r"PDF|Markdown|题库|笔记|刷新)"
+    r"知识点|本题得分|已提交|PDF|Markdown|题库|笔记|刷新)"
 )
 
 
@@ -602,15 +610,21 @@ def _sane_options(opts, ans=""):
         pairs = [(str(k).strip().upper(), str(t).strip()) for k, t in opts]
     except Exception:
         return []
-    if not (2 <= len(pairs) <= 8):
-        return []
+    bad_from = None
     for i, (k, t) in enumerate(pairs):
         if k != chr(ord("A") + i):          # 必须是 A、B、C… 连续
-            return []
+            bad_from = i
+            break
         if not t or len(t) > 60:
-            return []
+            bad_from = i
+            break
         if _OPT_UI_NOISE.search(t):         # 界面文字混进来了
-            return []
+            bad_from = i
+            break
+    if bad_from is not None:
+        pairs = pairs[:bad_from]            # 尾巴上多出来的（F、一个知识点…）直接砍掉
+    if not (2 <= len(pairs) <= 8):
+        return []
 
     # 和模型给的答案对不上 → 说明选项抓错了（典型：OCR 把右侧面板串进来）
     letter = ""
@@ -667,7 +681,7 @@ class AnswerOverlay(QWidget):
         self.title.setStyleSheet("font-size:13px;color:#9aa4b2;")
         self.btn_fix = QPushButton("纠错")
         self.btn_copy = QPushButton("复制")
-        self.btn_retry = QPushButton("重问")
+        self.btn_retry = QPushButton("立即识别")
         self.btn_close = QPushButton("×")
         self.btn_close.setFixedWidth(30)
         for b in (self.btn_fix, self.btn_copy, self.btn_retry, self.btn_close):
@@ -724,7 +738,7 @@ class AnswerOverlay(QWidget):
 
         self.btn_fix.clicked.connect(self.do_fix)
         self.btn_copy.clicked.connect(self.copy_text)
-        self.btn_retry.clicked.connect(host.ask_again)
+        self.btn_retry.clicked.connect(host.shot_once)
         self.btn_close.clicked.connect(self.hide)
         self.apply_settings()
 
@@ -869,7 +883,7 @@ class AnswerOverlay(QWidget):
         web_view.math_height(self.body, got)
 
     def _render_multi(self, mf):
-        """多题卡片：每题一块（序号 + 答案 + 解析），不再把几道题糊成一坨。"""
+        """多题卡片：每题一块（序号 + 答案 + 解析）不再把几道题糊成一坨。"""
         import html as _html
 
         items = mf.get("items") or []
@@ -944,11 +958,10 @@ class AnswerOverlay(QWidget):
         # 判断题：解析被写进答案里时，把多出来的解释挪到解析区
         ans, tail = normalize_judge(ans, tail, getattr(self.host, "last_question", "") or "")
 
-        # 从题干里解析选项（A．xxx B．xxx）
+        # 从题干里解析选项：先按 A．xxx，再兜底「一行一个、没字母」的页面
         opts = []
         try:
-            import paper_export as _pe
-            _, opts = _pe.parse_options(getattr(self.host, "last_question", "") or "")
+            _stem0, opts = parse_question_options(getattr(self.host, "last_question", "") or "")
         except Exception:
             opts = []
 
@@ -967,9 +980,17 @@ class AnswerOverlay(QWidget):
                 if k.upper() == letter:
                     pick = txt
                     break
-            rest = _re.sub(r"^\s*[A-Ha-h]\s*[．.、:：]?\s*", "", ans or "").strip()
-            # 模型只回了字母 → 用OCR选项补原文；模型自己写了原文 → 以模型为准
-            big = f"{letter}．{pick}" if (pick and len(rest) <= 1) else ans
+            # 统一成「字母．选项原文」；多出来的解释全部挪进解析区
+            rest = ans or ""
+            rest = _re.sub(r"^\s*(?:正确答案|参考答案|答案)\s*[:：]?\s*", "", rest)
+            rest = _re.sub(r"^\s*[A-Ha-h]\s*[．.、:：)）]?\s*", "", rest)
+            if pick:
+                rest = rest.replace(pick, "", 1).strip(" \t\r\n，。；;")
+                if rest:
+                    tail = (rest + ("\n\n" + tail if tail else "")).strip()
+                big = f"{letter}．{pick}"
+            else:
+                big = ans
         else:
             big = ans
 
@@ -1323,26 +1344,98 @@ class WinCombo(QComboBox):
 
 
 class KeyCapture(QDialog):
-    """按一下要绑定的键。"""
+    """按任意键 / 点鼠标侧键来绑定。Esc 取消。"""
+
+    captured = pyqtSignal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.key_name = None
+        self._kl = None
+        self._ml = None
         self.setWindowTitle("按下新的快捷键")
-        self.setFixedSize(320, 120)
+        self.setFixedSize(380, 150)
         lay = QVBoxLayout(self)
-        tip = QLabel("请按 F1 ~ F12 中的一个键\n（Esc 取消）")
+        tip = QLabel("直接按一个键，或点鼠标侧键（X1/X2）\n组合键只取最后按下的那个键 · Esc 取消")
         tip.setAlignment(Qt.AlignCenter)
         lay.addWidget(tip)
+        self.captured.connect(self._done)
+        QTimer.singleShot(150, self._start)
 
-    def keyPressEvent(self, e):
-        k = e.key()
-        if k == Qt.Key_Escape:
+    def _start(self):
+        try:
+            from pynput import keyboard as pk, mouse as pm
+        except Exception:
+            return
+        mods = set()
+        for nm in ("ctrl", "ctrl_l", "ctrl_r", "alt", "alt_l", "alt_r",
+                   "shift", "shift_l", "shift_r", "cmd", "cmd_l", "cmd_r"):
+            k = getattr(pk.Key, nm, None)
+            if k is not None:
+                mods.add(k)
+
+        def on_press(key):
+            try:
+                if key in mods:
+                    return
+            except Exception:
+                pass
+            if isinstance(key, pk.KeyCode):
+                ch = getattr(key, "char", None)
+                if not ch or not ch.isprintable():
+                    return
+                self.captured.emit(ch.lower())
+                return
+            nm = getattr(key, "name", None) or str(key)
+            self.captured.emit(str(nm).lower())
+
+        def on_click(x, y, button, pressed):
+            if not pressed:
+                return
+            if button == pm.Button.x1:
+                self.captured.emit("mouse4")
+            elif button == pm.Button.x2:
+                self.captured.emit("mouse5")
+
+        try:
+            self._kl = pk.Listener(on_press=on_press)
+            self._kl.daemon = True
+            self._kl.start()
+            self._ml = pm.Listener(on_click=on_click)
+            self._ml.daemon = True
+            self._ml.start()
+        except Exception:
+            pass
+
+    def _stop(self):
+        for l in (self._kl, self._ml):
+            try:
+                if l is not None:
+                    l.stop()
+            except Exception:
+                pass
+        self._kl = self._ml = None
+
+    @safe_slot
+    def _done(self, name):
+        self._stop()
+        if name in ("esc", "escape"):
             self.reject()
             return
-        if Qt.Key_F1 <= k <= Qt.Key_F12:
-            self.key_name = "F%d" % (k - Qt.Key_F1 + 1)
-            self.accept()
+        self.key_name = name
+        self.accept()
+
+    def reject(self):
+        self._stop()
+        super().reject()
+
+    def closeEvent(self, e):
+        self._stop()
+        super().closeEvent(e)
+
+    def keyPressEvent(self, e):
+        if e.key() == Qt.Key_Escape:
+            self.reject()
             return
         super().keyPressEvent(e)
 
@@ -1354,6 +1447,23 @@ HOTKEY_ITEMS = (
     ("again", "重问一次"),
     ("overlay", "显示 / 隐藏答案窗"),
 )
+
+
+class _LoginsFetchThread(QThread):
+    """后台向账号服务器拉取登录历史，避免阻塞设置页。"""
+    done = pyqtSignal(object)
+
+    def __init__(self, token, parent=None):
+        super().__init__(parent)
+        self.token = str(token or "")
+
+    def run(self):
+        try:
+            import account_sync
+            res = account_sync.me(self.token)
+        except Exception as e:
+            res = {"ok": False, "message": str(e)}
+        self.done.emit(res if isinstance(res, dict) else {})
 
 
 class SettingsPage(QWidget):
@@ -1371,9 +1481,13 @@ class SettingsPage(QWidget):
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(12)
-        _title = QLabel("设置")
+        _title = QLabel("账号与设置")
         _title.setObjectName("pageTitle")
         outer.addWidget(_title)
+        _sub = QLabel("登录 Knowlib 账号后可跨设备同步题库、搜题记录、试卷与收藏；这里也能查看账号的登录设备和同步情况。")
+        _sub.setObjectName("sub")
+        _sub.setWordWrap(True)
+        outer.addWidget(_sub)
 
         lay = QHBoxLayout()
         lay.setContentsMargins(0, 0, 0, 0)
@@ -1384,8 +1498,8 @@ class SettingsPage(QWidget):
         self.subnav.setObjectName("subNav")
         self.subnav.setFixedWidth(168)
         self.subnav.setFocusPolicy(Qt.NoFocus)
-        self.subnav.addItems(["常规", "设备", "模型与密钥", "快捷键", "答案窗"])
-        self.subnav.setCurrentRow(0)
+        self.subnav.addItems(["常规", "账号与设备", "模型与密钥", "快捷键", "答案窗"])
+        self.subnav.setCurrentRow(1)
         lay.addWidget(self.subnav)
 
         right = QVBoxLayout()
@@ -1399,7 +1513,23 @@ class SettingsPage(QWidget):
         lay.addLayout(right, 1)
         outer.addLayout(lay, 1)
 
+        # 底部操作栏：所有二级页共用，改完点「保存设置」才会写入 config.json
+        foot = QHBoxLayout()
+        foot.setContentsMargins(0, 0, 0, 0)
+        foot.setSpacing(8)
+        self.save_hint = QLabel("改完点「保存设置」生效")
+        self.save_hint.setObjectName("sub")
+        foot.addWidget(self.save_hint, 1)
+        self.btn_save_settings = QPushButton("保存设置")
+        self.btn_save_settings.setObjectName("primary")
+        self.btn_save_settings.setCursor(Qt.PointingHandCursor)
+        self.btn_save_settings.setMinimumWidth(96)
+        self.btn_save_settings.clicked.connect(self.do_save)
+        foot.addWidget(self.btn_save_settings)
+        outer.addLayout(foot)
+
         self.subnav.currentRowChanged.connect(self.stack.setCurrentIndex)
+        self.stack.setCurrentIndex(self.subnav.currentRow())
         self.provider.currentTextChanged.connect(self._on_provider)
 
     def _wrap_scroll(self, w):
@@ -1424,65 +1554,85 @@ class SettingsPage(QWidget):
         c2 = QVBoxLayout(card2)
         c2.setContentsMargins(16, 14, 16, 14)
         c2.setSpacing(10)
-        t2 = QLabel("云同步（题库 / 搜题记录 / 试卷）")
+        t2 = QLabel("邮箱账号同步（题库 / 搜题记录 / 试卷 / 收藏）")
         t2.setObjectName("sectionTitle")
         c2.addWidget(t2)
 
-        tip2 = QLabel("两端（或多端）填同一个同步码，就能拿到同一份题库和搜题记录。"
-                      "新设备直接输码；没装 App 的手机可以用网页版。\n"
-                      "同步码和密钥保存在本机，填一次就行，之后自动同步；换设备时把这两个值填过去即可。")
+        tip2 = QLabel("用 Knowlib 账号的邮箱验证码登录（该邮箱没注册会自动注册）。"
+                      "同一个邮箱在网页版、手机 App、电脑登录后就是同一个账号，"
+                      "题库、搜题记录、我发布的试卷和账号收藏会同步。\n"
+                      "登录一次即可，之后启动时自动同步（每 10 分钟再同步一次），不再需要同步码。")
         tip2.setObjectName("sub")
         tip2.setWordWrap(True)
         c2.addWidget(tip2)
 
-        r1 = QHBoxLayout()
-        r1.setSpacing(8)
-        lb1 = QLabel("同步码")
-        lb1.setMinimumWidth(64)
-        self.sync_code = QLineEdit(self.cfg.get("sync_code", "") or "")
-        self.sync_code.setPlaceholderText("8 位同步码，例：4j5fsmcg")
-        r1.addWidget(lb1)
-        r1.addWidget(self.sync_code, 1)
-        c2.addLayout(r1)
+        # 未登录：邮箱 + 验证码
+        self.acc_login_box = QWidget()
+        al = QVBoxLayout(self.acc_login_box)
+        al.setContentsMargins(0, 0, 0, 0)
+        al.setSpacing(8)
+        re1 = QHBoxLayout()
+        re1.setSpacing(8)
+        lbe = QLabel("邮箱")
+        lbe.setMinimumWidth(64)
+        self.acc_email = QLineEdit(self.cfg.get("account_email", "") or "")
+        self.acc_email.setPlaceholderText("Knowlib 账号邮箱，例：name@qq.com")
+        re1.addWidget(lbe)
+        re1.addWidget(self.acc_email, 1)
+        al.addLayout(re1)
+        re2 = QHBoxLayout()
+        re2.setSpacing(8)
+        lbc = QLabel("验证码")
+        lbc.setMinimumWidth(64)
+        self.acc_code = QLineEdit()
+        self.acc_code.setPlaceholderText("邮件里的 6 位数字验证码")
+        self.acc_code.setMaxLength(8)
+        self.acc_code.returnPressed.connect(self.do_acc_login)
+        self.btn_acc_send = QPushButton("发送验证码")
+        self.btn_acc_send.setCursor(Qt.PointingHandCursor)
+        self.btn_acc_send.clicked.connect(self.do_acc_send_code)
+        self.btn_acc_login = QPushButton("登录 / 自动注册")
+        self.btn_acc_login.setObjectName("primary")
+        self.btn_acc_login.setCursor(Qt.PointingHandCursor)
+        self.btn_acc_login.clicked.connect(self.do_acc_login)
+        re2.addWidget(lbc)
+        re2.addWidget(self.acc_code, 1)
+        re2.addWidget(self.btn_acc_send)
+        re2.addWidget(self.btn_acc_login)
+        al.addLayout(re2)
+        c2.addWidget(self.acc_login_box)
 
-        r2 = QHBoxLayout()
-        r2.setSpacing(8)
-        lb2 = QLabel("同步密钥")
-        lb2.setMinimumWidth(64)
-        self.sync_key = QLineEdit(self.cfg.get("sync_key", "") or "")
-        self.sync_key.setPlaceholderText("新建同步码时自动生成，写入/读取都要它")
-        r2.addWidget(lb2)
-        r2.addWidget(self.sync_key, 1)
-        c2.addLayout(r2)
+        # 已登录：账号 + 退出
+        self.acc_who_box = QWidget()
+        aw = QHBoxLayout(self.acc_who_box)
+        aw.setContentsMargins(0, 0, 0, 0)
+        aw.setSpacing(8)
+        self.acc_who = QLabel("")
+        self.acc_who.setWordWrap(True)
+        self.btn_acc_logout = QPushButton("退出登录")
+        self.btn_acc_logout.setCursor(Qt.PointingHandCursor)
+        self.btn_acc_logout.clicked.connect(self.do_acc_logout)
+        aw.addWidget(self.acc_who, 1)
+        aw.addWidget(self.btn_acc_logout)
+        c2.addWidget(self.acc_who_box)
 
         r3 = QHBoxLayout()
         r3.setSpacing(8)
-        self.btn_sync_new = QPushButton("新建同步码")
-        self.btn_sync_new.setCursor(Qt.PointingHandCursor)
         self.btn_sync_now = QPushButton("立即同步")
         self.btn_sync_now.setObjectName("primary")
         self.btn_sync_now.setCursor(Qt.PointingHandCursor)
-        self.btn_sync_web = QPushButton("网页版")
+        self.btn_sync_web = QPushButton("打开网页版账号")
         self.btn_sync_web.setCursor(Qt.PointingHandCursor)
-        self.btn_sync_qr = QPushButton("二维码配对")
-        self.btn_sync_qr.setCursor(Qt.PointingHandCursor)
-        self.btn_sync_new.clicked.connect(self.do_sync_new)
         self.btn_sync_now.clicked.connect(self.do_sync_now)
         self.btn_sync_web.clicked.connect(self.open_sync_web)
-        self.btn_sync_qr.clicked.connect(self.do_sync_qr)
-        r3.addWidget(self.btn_sync_new)
         r3.addWidget(self.btn_sync_now)
         r3.addWidget(self.btn_sync_web)
-        r3.addWidget(self.btn_sync_qr)
-        self.btn_sync_dev = QPushButton("设备")
-        self.btn_sync_dev.setCursor(Qt.PointingHandCursor)
-        self.btn_sync_dev.clicked.connect(self.do_sync_devices)
-        r3.addWidget(self.btn_sync_dev)
         r3.addStretch(1)
         self.sync_state = QLabel(self.cfg.get("sync_last") or "尚未同步")
         self.sync_state.setObjectName("sub")
-        r3.addWidget(self.sync_state)
+        self.sync_state.setWordWrap(True)
         c2.addLayout(r3)
+        c2.addWidget(self.sync_state)
 
         self.sync_auto = QCheckBox("启动时自动同步（每 10 分钟再同步一次）")
         self.sync_auto.setChecked(bool(self.cfg.get("sync_auto", True)))
@@ -1496,82 +1646,157 @@ class SettingsPage(QWidget):
         cD = QVBoxLayout(cardD)
         cD.setContentsMargins(16, 14, 16, 14)
         cD.setSpacing(8)
-        tD = QLabel("设备")
+        tD = QLabel("登录历史与设备")
         tD.setObjectName("sectionTitle")
         cD.addWidget(tD)
-        tipD = QLabel("同一个同步码下的设备都会出现在左边；点一台看它的详情和同步内容。"
-                      "左右两栏各自滚动，拖右边不会带着左边跑。")
+        tipD = QLabel("同一个账号在网页、手机和电脑上的登录记录。带「在线」的是当前仍有效的登录；"
+                      "记录由账号服务器提供，换电脑或退出后重新同步即可刷新。")
         tipD.setObjectName("sub")
         tipD.setWordWrap(True)
         cD.addWidget(tipD)
 
-        bodyD = QHBoxLayout()
-        bodyD.setSpacing(12)
+        bodyD = QVBoxLayout()
+        bodyD.setSpacing(8)
         self.dev_list = QListWidget()
-        self.dev_list.setFixedWidth(232)
-        self.dev_list.setMinimumHeight(180)
+        self.dev_list.setMinimumHeight(128)
+        self.dev_list.setMaximumHeight(172)
         self.dev_list.currentRowChanged.connect(self.on_dev_pick)
-        bodyD.addWidget(self.dev_list, 0)
+        bodyD.addWidget(self.dev_list)
 
-        rD = QVBoxLayout()
-        rD.setSpacing(6)
         self.dev_title = QLabel("还没同步过")
         self.dev_title.setStyleSheet("font-size:14px;font-weight:600;")
-        rD.addWidget(self.dev_title)
+        self.dev_title.setWordWrap(True)
+        bodyD.addWidget(self.dev_title)
         self.dev_meta = QLabel("点一次「立即同步」，这里会列出这台设备的系统、标识、最近同步时间。")
         self.dev_meta.setObjectName("sub")
         self.dev_meta.setWordWrap(True)
-        rD.addWidget(self.dev_meta)
-
-        lb_items = QLabel("同步内容")
-        lb_items.setObjectName("sub")
-        rD.addWidget(lb_items)
-        self.dev_items = QListWidget()
-        self.dev_items.setMinimumHeight(120)
-        rD.addWidget(self.dev_items, 1)   # 自己带滚动条，不跟外层一起滚
+        self.dev_meta.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        bodyD.addWidget(self.dev_meta)
 
         rowD = QHBoxLayout()
-        rowD.setSpacing(8)
-        self.btn_dev_refresh = QPushButton("刷新")
+        rowD.setSpacing(10)
+        self.btn_dev_refresh = QPushButton("刷新登录记录")
         self.btn_dev_refresh.setCursor(Qt.PointingHandCursor)
-        self.btn_dev_refresh.clicked.connect(self.refresh_devices)
-        self.btn_dev_mine = QPushButton("设为本机设备")
-        self.btn_dev_mine.setCursor(Qt.PointingHandCursor)
-        self.btn_dev_mine.clicked.connect(self.mark_dev_mine)
+        self.btn_dev_refresh.clicked.connect(self.fetch_devices_from_server)
         rowD.addWidget(self.btn_dev_refresh)
-        rowD.addWidget(self.btn_dev_mine)
         rowD.addStretch(1)
-        rD.addLayout(rowD)
-        bodyD.addLayout(rD, 1)
+        bodyD.addLayout(rowD)
         cD.addLayout(bodyD, 1)
 
         v.addWidget(cardD, 1)
+        self._refresh_account_ui()
+        self.refresh_devices(fetch=True)
         return w
 
     @safe_slot
-    def refresh_devices(self):
-        """把配置里登记的设备铺到左边列表，默认选中第一台。"""
+    def refresh_devices(self, fetch=False):
+        """把账号服务器返回的登录历史铺到列表，默认选中第一条。"""
         cur = self.dev_list.currentRow()
         self.dev_list.clear()
-        devs = sorted((self.cfg.get("sync_devices") or []),
-                      key=lambda x: x.get("ts") or 0, reverse=True)
-        mine = set(self.cfg.get("sync_mine") or [])
-        if not devs:
-            it = QListWidgetItem("（还没有设备）先点上面的「立即同步」")
+        try:
+            import cloud_sync as _cs
+            self_id = (_cs._device_info() or {}).get("id") or ""
+        except Exception:
+            self_id = ""
+        logs = [x for x in (self.cfg.get("account_logins") or []) if isinstance(x, dict)]
+        logs.sort(key=lambda x: x.get("ts") or 0, reverse=True)
+        if not logs:
+            tip = "登录后点「刷新登录记录」" if not (self.cfg.get("account_token") or "").strip() else "还没有登录记录，点「刷新登录记录」"
+            it = QListWidgetItem("（%s）" % tip)
             it.setFlags(Qt.NoItemFlags)
             self.dev_list.addItem(it)
             self.dev_title.setText("还没同步过")
-            self.dev_meta.setText("同步一次后，云端登记的设备会出现在这里。")
-            self.dev_items.clear()
+            self.dev_meta.setText("账号服务器登记过的登录设备会显示在这里；网页版和手机 App 的登录也会计入。")
+            if fetch:
+                self.fetch_devices_from_server()
             return
-        for d in devs:
-            did = d.get("id") or ""
-            name = d.get("name") or did or "未命名设备"
-            tag = " · 我的" if did in mine else ""
-            it = QListWidgetItem(name + tag)
-            it.setData(Qt.UserRole, d)
+        for d in logs:
+            dev = d.get("device") if isinstance(d.get("device"), dict) else {}
+            did = dev.get("id") or ""
+            name = d.get("name") or dev.get("name") or dev.get("os") or self._ua_name(d.get("ua")) or "未知设备"
+            tags = []
+            if d.get("active"):
+                tags.append("在线")
+            if did and did == self_id:
+                tags.append("本机")
+            if not dev:
+                tags.append("旧版登录")
+            ts = d.get("ts") or 0
+            if ts and ts < 100000000000:
+                ts *= 1000
+            when = time.strftime("%m-%d %H:%M", time.localtime(ts / 1000.0)) if ts else "未知时间"
+            it = QListWidgetItem("%s · %s%s" % (name, when,
+                                ("  [%s]" % " / ".join(tags)) if tags else ""))
+            it.setData(Qt.UserRole, dict(d, _ts=ts, _self=bool(did and did == self_id)))
             self.dev_list.addItem(it)
         self.dev_list.setCurrentRow(min(max(cur, 0), self.dev_list.count() - 1))
+        if fetch:
+            self.fetch_devices_from_server()
+
+    def fetch_devices_from_server(self):
+        """主动 GET /api/auth/me，让页面显示服务器最新设备信息。"""
+        token = (self.cfg.get("account_token") or "").strip()
+        if not token or os.environ.get("KL_NO_REMOTE_FETCH") == "1":
+            return
+        th = getattr(self, "_logins_thread", None)
+        if th is not None and th.isRunning():
+            return
+        try:
+            self.btn_dev_refresh.setEnabled(False)
+            self.btn_dev_refresh.setText("正在刷新…")
+            th = _LoginsFetchThread(token, self)
+            th.done.connect(self._on_logins_fetched)
+            th.finished.connect(th.deleteLater)
+            self._logins_thread = th
+            th.start()
+        except Exception:
+            self.btn_dev_refresh.setEnabled(True)
+            self.btn_dev_refresh.setText("刷新登录记录")
+
+    @safe_slot
+    def _on_logins_fetched(self, res):
+        self.btn_dev_refresh.setText("刷新登录记录")
+        self.btn_dev_refresh.setEnabled(bool((self.cfg.get("account_token") or "").strip()))
+        res = res if isinstance(res, dict) else {}
+        if not res.get("ok"):
+            msg = res.get("message") or ""
+            if msg and "过期" not in msg and "登录" not in msg:
+                self.acc_status.setText("刷新登录记录失败：" + str(msg))
+            return
+        logs = res.get("logins")
+        if isinstance(logs, list):
+            self.cfg["account_logins"] = logs
+        if isinstance(res.get("user"), dict):
+            self.cfg["account_user"] = res["user"]
+        self._account_persist()
+        self.refresh_devices()
+        self._refresh_account_ui()
+
+    @staticmethod
+    def _ua_name(ua):
+        u = str(ua or "")
+        if "Windows" in u:
+            return "Windows 电脑"
+        if "Android" in u:
+            return "Android 手机"
+        if "iPhone" in u:
+            return "iPhone"
+        if "iPad" in u:
+            return "iPad"
+        if "Mac OS X" in u or "Macintosh" in u:
+            return "Mac 电脑"
+        if "Linux" in u:
+            return "Linux 设备"
+        return ""
+
+    @staticmethod
+    def _ua_short(ua):
+        u = str(ua or "")
+        for key, name in (("Edg/", "Edge"), ("Chrome/", "Chrome"), ("Firefox/", "Firefox"),
+                          ("Safari/", "Safari"), ("Knowlib", "Knowlib 客户端")):
+            if key in u:
+                return name
+        return (u[:28] + "…") if len(u) > 28 else (u or "未知")
 
     @safe_slot
     def on_dev_pick(self, row):
@@ -1581,56 +1806,39 @@ class SettingsPage(QWidget):
         d = it.data(Qt.UserRole) if it else None
         if not d:
             return
-        did = d.get("id") or ""
-        mine = set(self.cfg.get("sync_mine") or [])
-        ts = d.get("ts") or 0
+        dev = d.get("device") if isinstance(d.get("device"), dict) else {}
+        did = dev.get("id") or ""
+        ts = d.get("_ts") or d.get("ts") or 0
         when = time.strftime("%Y-%m-%d %H:%M", time.localtime(ts / 1000.0)) if ts else "未知"
-        self.dev_title.setText(d.get("name") or did or "未命名设备")
-        self.dev_meta.setText("系统：%s\n标识：%s\n最近同步：%s\n%s"
-                              % (d.get("os") or "未知", did or "-", when,
-                                 "已标记为「我的设备」" if did in mine else "不是「我的设备」"))
-
-        # 同步内容（本机口径，能算的都算出来）
-        self.dev_items.clear()
-        rows = []
-        try:
-            import question_bank as _qb
-            st = _qb.stats() or {}
-            n = st.get("total") or st.get("count") or 0
-            rows.append("题库：%s 题" % n)
-        except Exception:
-            rows.append("题库：-")
-        try:
-            import cloud_sync as _cs
-            rows.append("搜题记录：%d 条" % len(_cs.local_history()))
-        except Exception:
-            rows.append("搜题记录：-")
-        try:
-            rows.append("组卷试卷：%d 份" % len(self.cfg.get("papers") or []))
-        except Exception:
-            rows.append("组卷试卷：-")
-        for t in rows:
-            self.dev_items.addItem(QListWidgetItem(t))
-
-    @safe_slot
-    def mark_dev_mine(self):
-        row = self.dev_list.currentRow()
-        if row < 0:
-            return
-        it = self.dev_list.item(row)
-        d = it.data(Qt.UserRole) if it else None
-        if not d:
-            return
-        did = d.get("id") or ""
-        mine = list(self.cfg.get("sync_mine") or [])
-        if did in mine:
-            mine.remove(did)
+        state = "当前在线" if d.get("active") else "已退出或已过期"
+        if d.get("_self"):
+            state += "（本机）"
+        client = d.get("client") or dev.get("client") or self._ua_short(d.get("ua"))
+        ver = d.get("version") or dev.get("version") or ""
+        if ver and str(ver) not in str(client):
+            client = "%s v%s" % (client, ver)
+        dname = d.get("name") or dev.get("name") or self._ua_name(d.get("ua")) or "未命名设备"
+        dos = d.get("os") or dev.get("os") or self._ua_name(d.get("ua")) or "未识别"
+        lines = ["设备：%s" % dname,
+                 "系统：%s" % dos,
+                 "状态：%s" % state,
+                 "登录时间：%s" % when,
+                 "IP：%s" % (d.get("ip") or "未知"),
+                 "客户端：%s" % client]
+        if did:
+            lines.append("设备编号：%s" % did)
+        last = d.get("lastSync") or 0
+        if last:
+            lw = time.strftime("%Y-%m-%d %H:%M", time.localtime(last / 1000.0)) if last >= 100000000000 else time.strftime("%Y-%m-%d %H:%M", time.localtime(last))
+            lines.append("最近同步：%s" % lw)
+            sc = d.get("sync") or {}
+            if isinstance(sc, dict) and sc:
+                lines.append("同步内容：题库 %s 题 · 搜题记录 %s 条 · 试卷 %s 份 · 收藏 %s 份"
+                             % (sc.get("q", 0), sc.get("h", 0), sc.get("p", 0), sc.get("fav", 0)))
         else:
-            mine.append(did)
-        self.cfg["sync_mine"] = mine
-        config_store.save(self.cfg)
-        self.refresh_devices()
-        self.on_dev_pick(row)
+            lines.append("最近同步：暂无同步记录")
+        self.dev_title.setText(str(dname).strip())
+        self.dev_meta.setText("\n".join(lines))
 
     # ---------------- 常规
     def _build_general(self):
@@ -1810,43 +2018,240 @@ class SettingsPage(QWidget):
             return
         QDesktopServices.openUrl(QUrl(info.get("url") or ""))
 
-    # ---------------- 云同步按钮
+    # ---------------- 邮箱账号 / 云同步按钮
+    def _account_persist(self):
+        try:
+            disk = config_store.load()
+            for k in ("account_token", "account_user"):
+                if k in self.cfg and self.cfg.get(k):
+                    disk[k] = self.cfg[k]
+                else:
+                    disk.pop(k, None)
+            for k in ("account_email", "sync_last", "papers", "account_fav", "sync_devices",
+                      "account_logins", "account_user"):
+                if k in self.cfg:
+                    disk[k] = self.cfg[k]
+            config_store.save(disk)
+            self.cfg = disk
+        except Exception:
+            pass
+        p = self.parent()
+        if p is not None and hasattr(p, "cfg"):
+            try:
+                p.cfg = dict(self.cfg)
+            except Exception:
+                pass
+            w = getattr(p, "worker", None)
+            if w is not None and hasattr(w, "cfg"):
+                try:
+                    w.cfg = dict(self.cfg)
+                except Exception:
+                    pass
+
+    def _refresh_account_ui(self, msg=None):
+        token = (self.cfg.get("account_token") or "").strip()
+        email = (self.cfg.get("account_email") or "").strip()
+        user = self.cfg.get("account_user") or {}
+        if not isinstance(user, dict):
+            user = {}
+        if not email:
+            email = user.get("email") or ""
+        name = user.get("username") or ""
+        self.acc_login_box.setVisible(not token)
+        self.acc_who_box.setVisible(bool(token))
+        self.btn_sync_now.setEnabled(bool(token))
+        self.btn_dev_refresh.setEnabled(bool(token))
+        if token:
+            who = "已登录：%s" % email
+            if name:
+                who += "（%s）" % name
+            self.acc_who.setText(who)
+        else:
+            self.acc_who.setText("")
+        if msg is not None:
+            self.sync_state.setText(msg)
+        elif not token:
+            self.sync_state.setText("未登录：输入邮箱获取验证码后登录")
+        else:
+            self.sync_state.setText(self.cfg.get("sync_last") or "已登录，尚未同步")
+
+    def _start_main_sync_timer(self):
+        p = self.parent()
+        if p is None:
+            return
+        t = getattr(p, "_sync_timer", None)
+        if t is None:
+            return
+        if self.sync_auto.isChecked():
+            if not t.isActive():
+                t.start()
+        else:
+            t.stop()
+
+    def _acc_send_ready(self):
+        try:
+            self.btn_acc_send.setEnabled(True)
+            self.btn_acc_send.setText("发送验证码")
+        except RuntimeError:
+            pass
+
     @safe_slot
-    def do_sync_new(self):
-        import cloud_sync
-        if self.sync_code.text().strip() and not ask_yes(
-                self, "新建同步码", "现在已经有同步码了，新建会换成一套全新的（旧数据不丢，但两端都要重填）。继续？"):
+    def do_acc_send_code(self):
+        import account_sync
+        email = self.acc_email.text().strip()
+        if not account_sync.valid_email(email):
+            self.sync_state.setText("邮箱格式不正确")
             return
-        j = cloud_sync.new_sync_code()
-        if not j.get("ok"):
-            self.sync_state.setText("新建失败：%s" % (j.get("message") or "网络不通"))
+        self.btn_acc_send.setEnabled(False)
+        self.sync_state.setText("正在发送验证码…")
+        QApplication.processEvents()
+        try:
+            r = account_sync.send_login_code(email)
+        except Exception as e:
+            r = {"ok": False, "msg": "发送失败：%s" % e}
+        if r.get("ok"):
+            self.cfg["account_email"] = email.lower()
+            self._account_persist()
+            self.sync_state.setText(r.get("msg") or "验证码已发送，请查收邮件")
+            self.btn_acc_send.setText("已发送（60s 后可重发）")
+            QTimer.singleShot(60000, self._acc_send_ready)
+        else:
+            self.btn_acc_send.setEnabled(True)
+            self.sync_state.setText(r.get("msg") or "发送失败")
+
+    @safe_slot
+    def do_acc_login(self):
+        import account_sync
+        email = self.acc_email.text().strip()
+        code = self.acc_code.text().strip()
+        if not account_sync.valid_email(email):
+            self.sync_state.setText("邮箱格式不正确")
             return
-        self.sync_code.setText(j.get("code") or "")
-        self.sync_key.setText(j.get("key") or "")
-        self.sync_state.setText("已生成新同步码（记得保存设置）")
+        if not code.isdigit() or not (4 <= len(code) <= 8):
+            self.sync_state.setText("请填写邮件里的数字验证码")
+            return
+        self.btn_acc_login.setEnabled(False)
+        self.sync_state.setText("正在登录…")
+        QApplication.processEvents()
+        try:
+            r = account_sync.login_code(email, code)
+        except Exception as e:
+            r = {"ok": False, "msg": "登录失败：%s" % e}
+        self.btn_acc_login.setEnabled(True)
+        if not r.get("ok"):
+            self.sync_state.setText(r.get("msg") or "登录失败")
+            return
+        user = r.get("user") or {}
+        if not isinstance(user, dict):
+            user = {}
+        token = (r.get("token") or "").strip()
+        if not token:
+            self.sync_state.setText("登录失败：服务器没有返回令牌")
+            return
+        self.cfg["account_token"] = token
+        self.cfg["account_email"] = user.get("email") or email.lower()
+        self.cfg["account_user"] = user
+        self.cfg["account_logins"] = r.get("logins") if isinstance(r.get("logins"), list) else []
+        if isinstance(r.get("fav"), list):
+            self.cfg["account_fav"] = r.get("fav")
+        self._account_persist()
+        self.acc_code.setText("")
+        self._refresh_account_ui("登录成功，正在同步本机内容…")
+        self.refresh_devices()
+        self._start_main_sync_timer()
+        self.do_sync_now()
+
+    @safe_slot
+    def do_acc_logout(self):
+        import account_sync
+        if not ask_yes(self, "退出登录", "退出后本机题库和搜题记录会保留，但不再自动同步。确定退出？"):
+            return
+        token = (self.cfg.get("account_token") or "").strip()
+        self.sync_state.setText("正在退出…")
+        QApplication.processEvents()
+        if token:
+            try:
+                account_sync.logout(token)
+            except Exception:
+                pass
+        for k in ("account_token", "account_user"):
+            self.cfg.pop(k, None)
+        self._account_persist()
+        p = self.parent()
+        t = getattr(p, "_sync_timer", None) if p is not None else None
+        if t is not None:
+            t.stop()
+        self._refresh_account_ui("已退出登录（本机数据保留）")
 
     @safe_slot
     def do_sync_now(self):
         import cloud_sync
-        code = self.sync_code.text().strip()
-        key = self.sync_key.text().strip()
-        if not code or not key:
-            self.sync_state.setText("先填同步码和密钥")
+        token = (self.cfg.get("account_token") or "").strip()
+        if not token:
+            self.sync_state.setText("请先用邮箱验证码登录")
             return
-        cfg = dict(self.cfg)
-        cfg["sync_code"] = code
-        cfg["sync_key"] = key
         self.sync_state.setText("同步中…")
         QApplication.processEvents()
-        r = cloud_sync.sync_now(cfg)
-        self.sync_state.setText(r.get("msg") or "")
+        try:
+            cfg_send = config_store.load()
+            cfg_send.update(dict(self.cfg))
+            cfg_send["papers"] = config_store.load().get("papers") or {}
+            r = cloud_sync.sync_now(cfg_send)
+        except Exception as e:
+            r = {"ok": False, "msg": "同步出错：%s" % e}
+        if r.get("need_login"):
+            for k in ("account_token", "account_user"):
+                self.cfg.pop(k, None)
+            self._account_persist()
+            self._refresh_account_ui(r.get("msg") or "登录已失效，请重新登录")
+            p = self.parent()
+            t = getattr(p, "_sync_timer", None) if p is not None else None
+            if t is not None:
+                t.stop()
+            return
         if r.get("ok"):
-            self.cfg["sync_code"] = code
-            self.cfg["sync_key"] = key
             self.cfg["sync_last"] = time.strftime("%m-%d %H:%M 已同步")
+            if "papers" in r:
+                self.cfg["papers"] = r.get("papers") or {}
+            if "fav" in r:
+                self.cfg["account_fav"] = r.get("fav") or []
+            if isinstance(r.get("logins"), list):
+                self.cfg["account_logins"] = r.get("logins") or []
             if r.get("devices"):
                 self.cfg["sync_devices"] = r.get("devices")
-            config_store.save(self.cfg)
+            self._account_persist()
+            self.refresh_devices()
+            self._refresh_main_papers()
+            self.refresh_fav_state()
+            self._refresh_account_ui(r.get("msg") or self.cfg["sync_last"])
+        else:
+            self.sync_state.setText(r.get("msg") or "同步失败")
+
+    def _refresh_main_papers(self):
+        p = self.parent()
+        pp = getattr(p, "page_paper", None) if p is not None else None
+        if pp is not None and hasattr(pp, "reload_hist"):
+            try:
+                pp.reload_hist()
+            except Exception:
+                pass
+            dash = getattr(pp, "dash", None)
+            if dash is not None and hasattr(dash, "_reload_papers"):
+                try:
+                    dash._reload_papers()
+                except Exception:
+                    pass
+
+    def refresh_fav_state(self):
+        """同步完成后刷新在线试卷页的收藏按钮。"""
+        p = self.parent()
+        hub = getattr(p, "page_paper", None) if p is not None else None
+        online = getattr(hub, "online", None) if hub is not None else None
+        if online is not None and hasattr(online, "refresh_fav_btn"):
+            try:
+                online.refresh_fav_btn()
+            except Exception:
+                pass
 
     @safe_slot
     def do_sync_devices(self):
@@ -1856,11 +2261,11 @@ class SettingsPage(QWidget):
             return
         mine = set(self.cfg.get("sync_mine") or [])
         dlg = QDialog(self)
-        dlg.setWindowTitle("同步设备")
+        dlg.setWindowTitle("登录设备")
         dlg.resize(520, 360)
         v = QVBoxLayout(dlg)
-        tip = QLabel("勾选的是「我的设备」（换设备时用来确认）。\n"
-                     "所有设备共用同一个同步码，内容更新后下次同步自动合并。")
+        tip = QLabel("同一账号下登录过的设备都会显示在这里。\n"
+                     "所有设备共用同一个 Knowlib 账号，内容更新后下次同步自动合并。")
         tip.setObjectName("sub")
         tip.setWordWrap(True)
         v.addWidget(tip)
@@ -1898,66 +2303,7 @@ class SettingsPage(QWidget):
         self.sync_state.setText("已记住 %d 台我的设备" % len(picked))
 
     def open_sync_web(self):
-        code = self.sync_code.text().strip()
-        url = "https://knowlib.fun/sync.html" + (("#" + code) if code else "")
-        QDesktopServices.openUrl(QUrl(url))
-
-    @safe_slot
-    def do_sync_qr(self):
-        """生成配对二维码：手机扫一下就能打开网页版并自动带上同步码/密钥。"""
-        code = self.sync_code.text().strip()
-        key = self.sync_key.text().strip()
-        if not code:
-            self.sync_state.setText("先生成/填入同步码")
-            return
-        url = "https://knowlib.fun/sync.html?code=%s&key=%s" % (code, key)
-        try:
-            import qrcode
-            from PIL import Image as _Img
-            import io as _io
-            qr = qrcode.QRCode(border=2, box_size=8)
-            qr.add_data(url)
-            qr.make(fit=True)
-            img = qr.make_image(fill_color="black", back_color="white").convert("RGB")
-            buf = _io.BytesIO()
-            img.save(buf, format="PNG")
-            pm = QPixmap()
-            pm.loadFromData(buf.getvalue(), "PNG")
-        except Exception as e:
-            self.sync_state.setText("生成二维码失败：%s" % e)
-            return
-
-        dlg = QDialog(self)
-        dlg.setWindowTitle("手机扫码配对")
-        dlg.resize(380, 460)
-        v = QVBoxLayout(dlg)
-        tip = QLabel("用手机相机/微信扫一下：\n自动打开网页版题库，并带上你的同步码")
-        tip.setAlignment(Qt.AlignCenter)
-        tip.setWordWrap(True)
-        v.addWidget(tip)
-        lb = QLabel()
-        lb.setAlignment(Qt.AlignCenter)
-        lb.setPixmap(pm.scaled(280, 280, Qt.KeepAspectRatio, Qt.SmoothTransformation))
-        v.addWidget(lb, 1)
-        code_lb = QLabel("同步码：%s" % code)
-        code_lb.setAlignment(Qt.AlignCenter)
-        code_lb.setObjectName("sub")
-        v.addWidget(code_lb)
-        warn = QLabel("⚠️ 二维码里带着写入密钥：只给自己手机扫，别发给别人")
-        warn.setAlignment(Qt.AlignCenter)
-        warn.setWordWrap(True)
-        warn.setStyleSheet("color:#d9534f;font-size:12px;")
-        v.addWidget(warn)
-        row = QHBoxLayout()
-        row.addStretch(1)
-        bcopy = QPushButton("复制链接")
-        bok = QPushButton("关闭")
-        row.addWidget(bcopy)
-        row.addWidget(bok)
-        v.addLayout(row)
-        bcopy.clicked.connect(lambda: (QApplication.clipboard().setText(url), tip.setText("链接已复制 ✓")))
-        bok.clicked.connect(dlg.accept)
-        dlg.exec_()
+        QDesktopServices.openUrl(QUrl("https://knowlib.fun/account.html"))
 
     # ---------------- 模型与密钥
     def _build_model(self):
@@ -2272,8 +2618,9 @@ class SettingsPage(QWidget):
         v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(12)
 
-        hint = QLabel("点右边的按键可以改成 F1~F12；截图/答题时用得到。")
+        hint = QLabel("点右边的按键可以重录：任意键都行，鼠标侧键（X1/X2）也支持。")
         hint.setObjectName("sub")
+        hint.setWordWrap(True)
         v.addWidget(hint)
 
         card = QFrame()
@@ -2307,7 +2654,11 @@ class SettingsPage(QWidget):
     def _capture(self, action):
         dlg = KeyCapture(self)
         if dlg.exec_() == QDialog.Accepted and dlg.key_name:
-            self._hk_buttons[action].setText(dlg.key_name)
+            name = dlg.key_name
+            for a, b in getattr(self, "_hk_buttons", {}).items():
+                if a != action and b.text().strip().lower() == name.lower():
+                    b.setText("")
+            self._hk_buttons[action].setText(name)
 
     def _reset_hotkeys(self):
         for i, (action, _) in enumerate(HOTKEY_ITEMS):
@@ -2336,8 +2687,6 @@ class SettingsPage(QWidget):
         c["check_update"] = self.check_update.isChecked()
         c["close_action"] = self.close_action.currentData() or "tray"
         c["animations"] = self.animations.isChecked()
-        c["sync_code"] = self.sync_code.text().strip()
-        c["sync_key"] = self.sync_key.text().strip()
         c["sync_auto"] = self.sync_auto.isChecked()
         c["remote_on"] = self.remote_on.isChecked()
         try:
@@ -2347,8 +2696,8 @@ class SettingsPage(QWidget):
         hk = dict(c.get("hotkeys") or {})
         for action, _ in HOTKEY_ITEMS:
             b = self._hk_buttons.get(action)
-            if b and b.text().startswith("F"):
-                hk[action] = b.text()
+            if b and b.text().strip():
+                hk[action] = b.text().strip()
         c["hotkeys"] = hk
         c["overlay_opacity"] = self.sl_opacity.value()
         c["overlay_width"] = self.sl_width.value()
@@ -2429,11 +2778,15 @@ class HistoryPage(QWidget):
         lay.setSpacing(10)
 
         head = QHBoxLayout()
-        t = QLabel("历史记录")
+        t = QLabel("搜题记录")
         t.setObjectName("pageTitle")
         head.addWidget(t)
         head.addStretch(1)
         lay.addLayout(head)
+        _sub = QLabel("这里保存了每次截屏搜题的题目和答案。左边选记录，右边看解析，也可以把有用的题加入本地题库。")
+        _sub.setObjectName("sub")
+        _sub.setWordWrap(True)
+        lay.addWidget(_sub)
 
         top = QHBoxLayout()
         self.search = QLineEdit()
@@ -2475,21 +2828,11 @@ class HistoryPage(QWidget):
             self.view.setOpenExternalLinks(True)
         right.addWidget(self.view, 1)
 
-        # 工具栏放进横向滚动区：窗口再窄也不会把按钮文字压扁
-        bar = QScrollArea()
-        bar.setWidgetResizable(True)
-        bar.setFixedHeight(46)
-        bar.setFrameShape(QFrame.NoFrame)
-        bar.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        bar.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        bar.setStyleSheet("QScrollArea{background:transparent;}"
-                          "QScrollBar:horizontal{height:6px;background:transparent;}"
-                          "QScrollBar::handle:horizontal{background:#30363d;border-radius:3px;}"
-                          "QScrollBar::add-line,QScrollBar::sub-line{width:0;}")
+        # 两行紧凑工具栏：窄窗口也能完整显示，不需要横向拖动
         holder = QWidget()
-        tools = QHBoxLayout(holder)
-        tools.setContentsMargins(0, 0, 0, 6)
-        tools.setSpacing(8)
+        tools_box = QVBoxLayout(holder)
+        tools_box.setContentsMargins(0, 2, 0, 0)
+        tools_box.setSpacing(6)
 
         self.btn_add = self._mkbtn("加入题库（选中 0）", self.add_selected)
         self.btn_add_all = self._mkbtn("有效项全部入库", self.add_all_to_bank)
@@ -2498,13 +2841,17 @@ class HistoryPage(QWidget):
         self.btn_del = self._mkbtn("清空全部", self.clear_all)
         self.btn_close = self._mkbtn("← 返回", self._go_back)
         self.btn_close.setVisible(False)
-        for b in (self.btn_add, self.btn_add_all, self.btn_clean,
-                  self.btn_del_sel, self.btn_del, self.btn_close):
-            b.setFixedHeight(30)
-            tools.addWidget(b)
-        tools.addStretch(1)
-        bar.setWidget(holder)
-        right.addWidget(bar)
+        for _row_btns in ((self.btn_add, self.btn_add_all),
+                          (self.btn_clean, self.btn_del_sel, self.btn_close),
+                          (self.btn_del,)):
+            _r = QHBoxLayout()
+            _r.setSpacing(6)
+            for b in _row_btns:
+                b.setFixedHeight(30)
+                b.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+                _r.addWidget(b)
+            tools_box.addLayout(_r)
+        right.addWidget(holder)
 
         body.addLayout(right, 1)
         lay.addLayout(body, 1)
@@ -2949,6 +3296,7 @@ class DashDialog(QDialog):
         th.ok.connect(self._on_data)
         th.bad.connect(self._on_err)
         self._th = th
+        self._loading_code = code
         th.start()
 
     @safe_slot
@@ -3074,6 +3422,7 @@ class OnlinePage(QWidget):
         self._c = theme_colors(getattr(parent, "theme", LIGHT))
         self.doc = {}
         self.qs = []
+        self.code = ""
         self.row = -1
         self.picked = {}          # 题号 -> 选过的 key
         self.saved = set()        # 已收藏的题号
@@ -3098,15 +3447,22 @@ class OnlinePage(QWidget):
         self.btn_open.setObjectName("primary")
         self.btn_open.setMinimumWidth(72)
         self.btn_open.clicked.connect(self.open_link)
-        self.btn_save_all = QPushButton("收藏整卷")
+        self.btn_save_all = QPushButton("整卷加入题库")
         self.btn_save_all.setCursor(Qt.PointingHandCursor)
         self.btn_save_all.clicked.connect(self.save_all)
+        self.btn_save_all.setToolTip("把这份试卷的全部题目保存到本机题库（不限定账号）")
+        self.btn_fav = QPushButton("☆ 收藏试卷")
+        self.btn_fav.setObjectName("ghost")
+        self.btn_fav.setCursor(Qt.PointingHandCursor)
+        self.btn_fav.setToolTip("收藏到当前登录账号；其他设备登录同一账号后也能看到")
+        self.btn_fav.clicked.connect(self.toggle_fav)
         row1.addWidget(self.link, 1)
         row1.addWidget(self.btn_open)
         if self.use_web:
             # 每题卡片上已经「加入题库」，这里只留一个整卷收藏
             self.btn_save_all.setObjectName("ghost")
             row1.addWidget(self.btn_save_all)
+            row1.addWidget(self.btn_fav)
         lay.addLayout(row1)
 
         self.tip = QLabel("")
@@ -3244,6 +3600,50 @@ class OnlinePage(QWidget):
         self._th = th
         th.start()
 
+    def _fav_list(self):
+        try:
+            return list(config_store.load().get("account_fav") or [])
+        except Exception:
+            return []
+
+    def refresh_fav_btn(self):
+        fav = self.code and any((f.get("code") == self.code) if isinstance(f, dict) else f == self.code
+                                for f in self._fav_list())
+        self.btn_fav.setText("★ 已收藏" if fav else "☆ 收藏试卷")
+        self.btn_fav.setToolTip("这份试卷已收藏到账号，点击可取消" if fav else
+                                "收藏到当前登录账号；其他设备登录同一账号后也能看到")
+
+    def toggle_fav(self):
+        if not self.code:
+            self.tip.setText("先打开一份试卷，再收藏。")
+            self.tip.setVisible(True)
+            return
+        cfg = config_store.load()
+        if not cfg.get("account_token"):
+            self.tip.setText("请先到「账号与设置」登录 Knowlib 账号，再收藏试卷。")
+            self.tip.setVisible(True)
+            return
+        fav = any((f.get("code") == self.code) if isinstance(f, dict) else f == self.code
+                  for f in self._fav_list())
+        j = (cloud_sync.fav_del(self.code) if fav else
+             cloud_sync.fav_add(self.code, str(self.doc.get("title") or "") if isinstance(self.doc, dict) else ""))
+        if not j or j.get("ok") is False:
+            msg = (j or {}).get("message") or "请求失败"
+            if msg in ("login required", "no token", "auth"):
+                msg = "登录已失效，请到「账号与设置」重新登录"
+            self.tip.setText("收藏失败：" + str(msg))
+            self.tip.setVisible(True)
+            return
+        self.tip.setText("已取消收藏" if fav else "已收藏到账号 ✓ 其他设备会在同步后看到")
+        self.tip.setVisible(True)
+        self.refresh_fav_btn()
+        try:
+            sp = getattr(self.window(), "page_settings", None)
+            if sp is not None:
+                sp.refresh_fav_state()
+        except Exception:
+            pass
+
     @safe_slot
     def _on_err(self, msg):
         self.btn_open.setEnabled(True)
@@ -3254,11 +3654,13 @@ class OnlinePage(QWidget):
     def _on_doc(self, doc, qs):
         self.btn_open.setEnabled(True)
         self.doc = doc or {}
+        self.code = str(self.doc.get("code") or getattr(self, "_loading_code", "") or "").strip()
         self.qs = qs or []
         self.row = -1
         self.picked = {}
         self.saved = set()
         self._answer_open = False
+        self.refresh_fav_btn()
         if self.ans is not None:
             self.ans.setVisible(False)
         title = (self.doc.get("title") or "在线试卷").strip()
@@ -3276,7 +3678,7 @@ class OnlinePage(QWidget):
             except Exception as e:
                 self.tip.setText("渲染失败：%s" % e)
                 self.tip.setVisible(True)
-            self.stat.setText("已加入 0 / %d" % len(self.qs))
+            self.stat.setText("整卷加入题库：已加入 %d / %d 题" % (len(self.saved), len(self.qs)))
             return
         self.tip.setText("《%s》· %d 题 · 共 %g 分" % (title, len(self.qs), total))
         self.tip.setVisible(True)
@@ -3512,43 +3914,61 @@ class _DashPanel(QWidget):
         v.setSpacing(10)
 
         row = QHBoxLayout()
+        row.setSpacing(8)
         self.pick = WinCombo()
-        self.pick.setMinimumWidth(240)
+        self.pick.setMinimumWidth(160)
+        self.pick.setToolTip("选择要查看的试卷（本地发布的、手动添加的、同账号同步来的都在这里）")
         self.pick.activated[int].connect(self._on_pick)
         row.addWidget(self.pick, 1)
-        self.btn = QPushButton("刷新")
+        self.btn_prev = QPushButton("上一份")
+        self.btn_prev.setCursor(Qt.PointingHandCursor)
+        self.btn_prev.clicked.connect(lambda: self._step(-1))
+        row.addWidget(self.btn_prev)
+        self.btn_next = QPushButton("下一份")
+        self.btn_next.setCursor(Qt.PointingHandCursor)
+        self.btn_next.clicked.connect(lambda: self._step(1))
+        row.addWidget(self.btn_next)
+        v.addLayout(row)
+
+        row2 = QHBoxLayout()
+        row2.setSpacing(8)
+        self.btn = QPushButton("刷新数据")
         self.btn.clicked.connect(self.reload)
-        row.addWidget(self.btn)
+        row2.addWidget(self.btn)
         self.btn_add = QPushButton("＋ 添加试卷…")
         self.btn_add.setToolTip("用「试卷短码 + 作者密钥」把别人的试卷加进列表，之后就能一直看它的后台")
         self.btn_add.clicked.connect(self.add_paper)
-        row.addWidget(self.btn_add)
+        row2.addWidget(self.btn_add)
         self.btn_del = QPushButton("移除")
         self.btn_del.setToolTip("只从本列表移除，不会删服务器上的试卷")
         self.btn_del.clicked.connect(self.remove_paper)
-        row.addWidget(self.btn_del)
+        row2.addWidget(self.btn_del)
+        row2.addStretch(1)
         self.chk = QCheckBox("自动刷新（20 秒）")
         self.chk.setChecked(True)
         self.chk.toggled.connect(self._toggle)
-        row.addWidget(self.chk)
-        v.addLayout(row)
+        row2.addWidget(self.chk)
+        v.addLayout(row2)
 
         krow = QHBoxLayout()
         self.kvlbl = QLabel("")
         self.kvlbl.setObjectName("sub")
         self.kvlbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.kvlbl.setWordWrap(True)
         krow.addWidget(self.kvlbl, 1)
         self.btn_copykey = QPushButton("复制密钥")
-        self.btn_copykey.setToolTip("复制当前试卷的短码链接和作者密钥（给别人/记下来都用得上）")
+        self.btn_copykey.setToolTip("复制当前试卷的链接和作者密钥，方便发给别人或自己保存")
         self.btn_copykey.clicked.connect(self.copy_key)
         krow.addWidget(self.btn_copykey)
         v.addLayout(krow)
 
         self.lbl = QLabel("选一份试卷看数据")
         self.lbl.setObjectName("sub")
+        self.lbl.setWordWrap(True)
         v.addWidget(self.lbl)
 
         self.view = QTextBrowser()
+        self.view.setStyleSheet("QTextBrowser{border:1px solid #d9dee8;border-radius:10px;padding:6px;}")
         v.addWidget(self.view, 1)
 
         self.timer = QTimer(self)
@@ -3565,11 +3985,26 @@ class _DashPanel(QWidget):
         else:
             rows = sorted(papers.items(), key=lambda kv: kv[1].get("t", 0), reverse=True)
             for code, info in rows:
-                self.pick.addItem("《%s》 %s" % (info.get("title") or "未命名", code),
+                self.pick.addItem("▼ 《%s》 · %s" % (info.get("title") or "未命名", code),
                                   (code, info.get("key") or ""))
         self.pick.blockSignals(False)
+        has_paper = any(self.pick.itemData(i) for i in range(self.pick.count()))
+        self.btn_prev.setEnabled(has_paper)
+        self.btn_next.setEnabled(has_paper)
+        self.btn_del.setEnabled(has_paper)
+        self.btn_copykey.setEnabled(has_paper)
         if self.pick.count():
             self._on_pick(0)
+
+    def _step(self, delta):
+        """按列表顺序快速切换上一份 / 下一份试卷。"""
+        n = self.pick.count()
+        if n <= 1:
+            return
+        cur = self.pick.currentIndex()
+        idx = (cur + delta) % n
+        self.pick.setCurrentIndex(idx)
+        self._on_pick(idx)
 
     def _on_pick(self, idx):
         data = self.pick.itemData(idx)
@@ -3577,7 +4012,7 @@ class _DashPanel(QWidget):
             return
         self.code, self.key = data[0], data[1]
         try:
-            self.kvlbl.setText("短码：%s　作者密钥：%s" % (self.code, self.key or "（无）"))
+            self.kvlbl.setText("短码  %s　·　作者密钥  %s" % (self.code, self.key or "（无）"))
         except Exception:
             pass
         self.reload()
@@ -3694,40 +4129,54 @@ class _DashPanel(QWidget):
                 return "-"
             return ("%d 秒" % sec) if sec < 60 else ("%d 分 %d 秒" % (sec // 60, sec % 60))
 
+        from html import escape as _esc
         cards = [("浏览量", s.get("views") or 0), ("访客", s.get("visitors") or 0),
                  ("作答人数", s.get("users") or 0), ("作答次数", s.get("attempts") or 0),
                  ("平均分", "%s / %s" % (s.get("avgScore") or 0, j.get("total") or "-")),
                  ("平均用时", dur(s.get("avgDur")))]
         h = ["<div style='font-family:Microsoft YaHei UI'>"]
-        h.append("<table cellspacing=6><tr>")
-        for k, val in cards:
-            h.append("<td style='padding:8px 14px;border:1px solid #ddd;border-radius:8px'>"
-                     "<div style='font-size:11px;color:%s'>%s</div>"
-                     "<div style='font-size:18px;font-weight:700'>%s</div></td>" % (c["muted"], k, val))
-        h.append("</tr></table>")
+        # 三列两行数据卡：窄窗口也完整显示，不靠横向滚动
+        for start in (0, 3):
+            h.append("<table width='100%' cellspacing='5' cellpadding='0'>")
+            h.append("<tr>")
+            for k, val in cards[start:start + 3]:
+                h.append("<td width='33%%' align='center' style='padding:9px 4px;border:1px solid #d9dee8;'>"
+                         "<div style='font-size:11px;color:%s'>%s</div>"
+                         "<div style='font-size:17px;font-weight:700'>%s</div></td>" % (c["muted"], k, val))
+            h.append("</tr></table>")
 
-        h.append("<div style='font-size:13px;font-weight:600;margin:12px 0 4px'>作答的人</div>")
-        h.append("<table width='100%' cellspacing=0 cellpadding=5>")
-        h.append("<tr style='color:%s;font-size:11px'><td>设备</td><td>次数</td><td>首次</td>"
-                 "<td>最近</td><td>均分</td><td>最高</td><td>用时</td></tr>" % c["muted"])
+        h.append("<div style='font-size:14px;font-weight:700;margin:16px 0 4px'>作答的人（%d）</div>" %
+                 len(j.get("users") or []))
+        if not (j.get("users") or []):
+            h.append("<div style='color:%s;padding:8px 2px'>还没有人作答，把试卷链接发给同学就能收集作答记录。</div>" % c["muted"])
         for u in (j.get("users") or []):
             tag = " <span style='color:#d9534f'>(已排除)</span>" if u.get("ex") else ""
-            h.append("<tr style='border-top:1px solid #eee'><td>%s<br><span style='font-size:11px;color:%s'>%s</span>%s</td>"
-                     "<td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>" % (
-                         u.get("uid") or "-", c["muted"], u.get("device") or "", tag,
-                         u.get("count") or 0, fmt(u.get("first")), fmt(u.get("last")),
-                         u.get("avg") or 0, u.get("best") or 0, dur(u.get("avgDur"))))
-        if not (j.get("users") or []):
-            h.append("<tr><td colspan=7 style='color:%s'>还没有人作答</td></tr>" % c["muted"])
-        h.append("</table>")
+            uid = _esc(str(u.get("uid") or "-"))
+            devname = _esc(str(u.get("device") or "未知设备"))
+            h.append("<table width='100%' cellspacing='2' cellpadding='7' style='border:1px solid #e3e7ef;margin-top:5px'>")
+            h.append("<tr><td style='font-size:13px'><b>%s</b>%s<br>"
+                     "<span style='font-size:11px;color:%s'>%s</span></td>"
+                     "<td align='right' style='font-size:13px'>均分 <b>%s</b> · 最高 <b>%s</b></td></tr>" % (
+                         uid, tag, c["muted"], devname, u.get("avg") or 0, u.get("best") or 0))
+            h.append("<tr><td style='font-size:11px;color:%s'>作答 %s 次 · 用时 %s</td>"
+                     "<td align='right' style='font-size:11px;color:%s'>首次 %s · 最近 %s</td></tr></table>" % (
+                         c["muted"], u.get("count") or 0, dur(u.get("avgDur")),
+                         c["muted"], fmt(u.get("first")), fmt(u.get("last"))))
+        h.append("</div>")
         self.view.setHtml("".join(h))
 
 
 class PaperHubPage(QWidget):
     """试卷主页面：在线试卷 / 历史试卷 / 试卷后台 / 组卷。"""
 
-    TABS = (("online", "在线试卷"), ("hist", "历史试卷"),
-            ("dash", "试卷后台"), ("compose", "新建试卷"))
+    TABS = (("online", "在线答题"), ("hist", "我的试卷"),
+            ("dash", "作答统计"), ("compose", "新建试卷"))
+    TAB_INFO = {
+        "online": ("在线答题", "粘贴同学发来的试卷链接开始作答；每题可加入题库，整份试卷可收藏到账号。"),
+        "hist": ("我的试卷", "本机和当前账号的试卷集中在这里；选中后可打开、查看作答统计或复制链接。"),
+        "dash": ("作答统计", "查看试卷的浏览、作答和得分情况；在顶部切换试卷，逐题统计会随选择更新。"),
+        "compose": ("新建试卷", "从题库勾选题目或导入文件，填写标题后导出文档，或发布为在线试卷。"),
+    }
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -3742,8 +4191,16 @@ class PaperHubPage(QWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(10)
 
-        bar = QHBoxLayout()
-        bar.setSpacing(6)
+        bar = QVBoxLayout()
+        bar.setSpacing(2)
+        self.pg_title = QLabel("在线答题")
+        self.pg_title.setObjectName("pageTitle")
+        bar.addWidget(self.pg_title)
+        self.pg_sub = QLabel("")
+        self.pg_sub.setObjectName("sub")
+        self.pg_sub.setWordWrap(True)
+        bar.addWidget(self.pg_sub)
+        bar.addSpacing(4)
         self.btn_tabs = {}
         self.on_tab = None
         # 四个分区现在在左侧上级菜单（navSub），页面顶部不再占一行
@@ -3837,6 +4294,12 @@ class PaperHubPage(QWidget):
     # ---------- tabs
     def show_tab(self, key):
         self._tab = key
+        if key not in self.TAB_INFO:
+            key = "online"
+            self._tab = key
+        _ptitle, _psub = self.TAB_INFO[key]
+        self.pg_title.setText(_ptitle)
+        self.pg_sub.setText(_psub)
         for k, b in self.btn_tabs.items():
             b.setChecked(k == key)
         idx = {"online": 0, "hist": 1, "dash": 2, "compose": 3}.get(key, 0)
@@ -3848,6 +4311,8 @@ class PaperHubPage(QWidget):
             traceback.print_exc()
         if key == "hist":
             self.reload_hist()
+        elif key == "online":
+            self.online.refresh_fav_btn()
         elif key == "compose":
             self.reload_bank()
         elif key == "dash":
@@ -3861,18 +4326,39 @@ class PaperHubPage(QWidget):
     # ---------- 历史试卷
     def reload_hist(self):
         self.hist.clear()
-        papers = dict(config_store.load().get("papers") or {})
-        if not papers:
-            it = QListWidgetItem("还没有发布过在线试卷（去「新建试卷」做一份）")
-            it.setFlags(Qt.NoItemFlags)
-            self.hist.addItem(it)
-            return
+        cfg_now = config_store.load()
+        papers = dict(cfg_now.get("papers") or {})
+        favs = list(cfg_now.get("account_fav") or [])
         rows = sorted(papers.items(), key=lambda kv: kv[1].get("t", 0), reverse=True)
         for code, info in rows:
             t = info.get("t") or 0
             when = time.strftime("%m-%d %H:%M", time.localtime(t / 1000.0)) if t else ""
             it = QListWidgetItem("《%s》  %s  %s" % (info.get("title") or "未命名", code, when))
             it.setData(Qt.UserRole, (code, info.get("key") or "", info.get("title") or ""))
+            self.hist.addItem(it)
+        seen = set(papers.keys())
+        fav_rows = []
+        for f in favs:
+            if not isinstance(f, dict):
+                continue
+            code = str(f.get("code") or "").strip()
+            if not code or code in seen:
+                continue
+            seen.add(code)
+            fav_rows.append((f, code))
+        fav_rows.sort(key=lambda cf: (cf[0].get("ts") or 0), reverse=True)
+        for f, code in fav_rows:
+            ts = int(f.get("ts") or 0)
+            if ts and ts < 10 ** 11:
+                ts *= 1000
+            when = time.strftime("%m-%d %H:%M", time.localtime(ts / 1000.0)) if ts else ""
+            title = f.get("title") or "未命名"
+            it = QListWidgetItem("★ 收藏《%s》  %s  %s" % (title, code, when))
+            it.setData(Qt.UserRole, (code, "", title))
+            self.hist.addItem(it)
+        if not rows and not fav_rows:
+            it = QListWidgetItem("还没有发布过在线试卷，也没有账号收藏（去「新建试卷」做一份，或在网页/手机上收藏试卷）")
+            it.setFlags(Qt.NoItemFlags)
             self.hist.addItem(it)
 
     def _hist_sel(self):
@@ -4427,11 +4913,15 @@ class BankPage(QWidget):
             if qtype == "judge" and ans in ("正确", "错误"):
                 ans = "对" if ans == "正确" else "错"
             score = float(it.get("score") or 0) or (2.0 if qtype in ("choice", "judge", "blank") else 5.0)
+            # 多选题：答案为多个字母（且是选择题）时标记 multi，网页/App 端据此切换多选交互
+            _letters = [c for c in str(ans).upper() if 'A' <= c <= 'H']
+            is_multi = (qtype == 'choice') and len(_letters) > 1
             qs.append({
-                "type": qtype, "typeName": tname, "stem": stem,
+                "type": qtype, "typeName": ("多选题" if is_multi else tname), "stem": stem,
                 "score": score,
                 "options": [{"label": k, "text": t} for k, t in (opts or [])],
                 "answer": ans, "answerMd": ans, "analysis": sol,
+                "multi": is_multi,
                 "img": "", "imgW": 0, "imgH": 0,
             })
         total = sum(q["score"] for q in qs)
@@ -4628,7 +5118,9 @@ class ScanWorker(QObject):
         self.force_once = False
         self.last_sig = None
         self.last_q_key = ""
+        self.last_q_norm = ""
         self.idle_rounds = 0
+        self.idle_since = None
         self.ocr = None
         self.bank_used = False
         self.bank_score = 0.0
@@ -4704,22 +5196,32 @@ class ScanWorker(QObject):
                 small = img.convert("L").resize((64, 40))
                 sig = list(small.getdata())
                 unchanged = False
-                if self.cfg.get("dedupe", True) and self.last_sig is not None and not self.force_once:
+                forced = bool(self.force_once)
+                if self.cfg.get("dedupe", True) and self.last_sig is not None and not forced:
                     diff = 0
+                    big = 0
                     for a, b in zip(sig, self.last_sig):
                         d = a - b
                         diff += d if d >= 0 else -d
-                    unchanged = (diff / len(sig)) < 2.2
+                        if d > 8 or d < -8:
+                            big += 1
+                    unchanged = (diff / len(sig)) < 2.2 and (big / max(1, len(sig))) < 0.006
                 self.last_sig = sig
                 if unchanged:
                     # 没变化：不 OCR、不请求，逐步放慢（省 CPU）
-                    self.idle_rounds = min(self.idle_rounds + 1, 8)
-                    if self.idle_rounds == 3:
-                        self.state.emit("监控中（画面没变化，已降频）", COLOR_IDLE)
-                    time.sleep(min(0.4 * self.idle_rounds, 3.0))
-                    continue
+                    if getattr(self, "idle_since", None) is None:
+                        self.idle_since = time.time()
+                    # 兜底：就算画面一直没变化，超过 6 秒也强识别一次，
+                    # 否则换了页面但相似度高时会永远卡在降频里
+                    if time.time() - self.idle_since < 6.0:
+                        self.idle_rounds = min(self.idle_rounds + 1, 8)
+                        if self.idle_rounds == 3:
+                            self.state.emit("监控中（画面没变化，已降频）", COLOR_IDLE)
+                        time.sleep(min(0.4 * self.idle_rounds, 1.5))
+                        continue
+                self.idle_since = None
                 self.idle_rounds = 0
-                self.force_once = False
+                # 注意：force_once 不能在这里清，要等 q_key 判完再清
 
                 self.state.emit("识别中…", COLOR_ACCENT)
                 eng = self.ensure_ocr()
@@ -4734,30 +5236,90 @@ class ScanWorker(QObject):
                     continue
 
                 q_key = "".join(text.split())[:300]
-                if q_key == self.last_q_key and not self.force_once:
+                # 模糊去重：OCR 同一道题两次会有细微差异，精确比对会误判成新题
+                _norm = re.sub(r"[^\u4e00-\u9fa5A-Za-z0-9]", "", text or "")[:400]
+                _same = (q_key == self.last_q_key)
+                if not _same and self.last_q_norm and _norm:
+                    try:
+                        import difflib
+                        _same = difflib.SequenceMatcher(
+                            None, _norm, self.last_q_norm).ratio() >= 0.90
+                    except Exception:
+                        _same = False
+                if _same and not forced:
+                    self.last_q_key = q_key
+                    if _norm:
+                        self.last_q_norm = _norm
+                    trace("skip similar q len=%d" % len(q_key))
                     self.detail.emit(f"OCR {ocr_cost:.2f}s · 同一道题，跳过（不重复请求）")
                     self.state.emit("同一道题，已跳过", COLOR_IDLE)
                     time.sleep(max(1.0, float(self.cfg.get("scan_interval", 1.2))))
                     continue
                 self.last_q_key = q_key
+                if _norm:
+                    self.last_q_norm = _norm
                 self.force_once = False
 
-                self.ocr_done.emit(text)
-                self.detail.emit(f"OCR {ocr_cost:.2f}s · {len(text)} 字 · 置信 {conf:.2f}")
+                # 先裁成「题干 + 选项」：页面侧边栏/地址栏/别的窗口标题全部丢掉
+                text_q = text
+                try:
+                    _t = md_render.trim_question_block(text)
+                    if _t and len(_t.strip()) >= 6:
+                        text_q = _t
+                except Exception:
+                    text_q = text
+                if text_q != text:
+                    trace("trim %d -> %d chars" % (len(text), len(text_q)))
+
+                # 守卫：不像题目的页面（比如切到了学习日志/导航页）直接不请求，
+                # 否则 AI 会硬着头皮编一个答案出来
+                _has_head = re.search(
+                    r"\d+\s*[.、．)）]\s*(?:单选|多选|判断|填空|简答|计算)?题", text_q or "")
+                _hint = re.search(
+                    r"[？?]|（\s*）|\(\s*\)|____|下列|以下|属于|哪一|哪种|哪个|是否", text_q or "")
+                if not _has_head and not _hint:
+                    trace("not-question skip len=%d" % len(text_q or ""))
+                    self.state.emit("没识别到题目（不是答题页？）", COLOR_IDLE)
+                    self.detail.emit(f"OCR {ocr_cost:.2f}s · 没题干特征，跳过")
+                    time.sleep(max(0.6, float(self.cfg.get("scan_interval", 1.2))))
+                    continue
+
+                self.ocr_done.emit(text_q)
+                self.detail.emit(
+                    f"OCR {ocr_cost:.2f}s · 取 {len(text_q)}/{len(text)} 字 · 置信 {conf:.2f}")
 
                 # 交给 AI 前先掎掉界面噪声（交卷/报错/导出 PDF/答题卡…）,
                 # 但别把内容删太多（保留 ≥ 60% 才用清洗版）
-                text_ai = text
+                text_ai = text_q
                 try:
-                    _clean = md_render.clean_text(text)
-                    if len(_clean) >= max(8, int(len(text) * 0.6)):
+                    _clean = md_render.clean_text(text_q)
+                    if len(_clean) >= max(8, int(len(text_q) * 0.6)):
                         text_ai = _clean
                 except Exception:
                     pass
 
                 # —— 先查本地题库（命中就秒回，不花 token）
                 if self.cfg.get("bank_first", True):
-                    hit = qbank.lookup(text)
+                    hit = None
+                    try:
+                        _cands = []
+                        try:
+                            _st, _op = md_render.split_loose_qa(text_q)
+                            if _st:
+                                _cands.append(_st)      # 纯题干先行，相似度最高
+                        except Exception:
+                            pass
+                        _cands.append(text_q)
+                        _cands.append(text)             # 兼容旧题库（原先存的是原文）
+                        for _c in _cands:
+                            if not _c:
+                                continue
+                            _h = qbank.lookup(_c)
+                            if _h:
+                                hit = _h
+                                break
+                    except Exception:
+                        hit = None
                     if hit:
                         self.bank_used = True
                         self.bank_score = float(hit.get("score", 0.0))
@@ -4791,7 +5353,7 @@ class ScanWorker(QObject):
                             f"图片作答失败（{type(e).__name__}），退回文字作答")
                         self.state.emit("请求 AI…", COLOR_ACCENT)
                         full, ai_cost = client.solve(
-                            text, on_delta=lambda d: self.delta.emit(d))
+                            text_ai, on_delta=lambda d: self.delta.emit(d))
                 else:
                     self.state.emit("请求 AI…", COLOR_ACCENT)
                     full, ai_cost = client.solve(text_ai, on_delta=lambda d: self.delta.emit(d))
@@ -5196,14 +5758,14 @@ class MainWindow(QWidget):
         self.nav = {}
         self._nav_text = {}
         self.nav_sub = {}
-        _PAPER_SUB = (("online", "在线试卷"), ("hist", "历史试卷"),
-                      ("dash", "试卷后台"), ("compose", "新建试卷"))
-        for key, icon, text in (("home", "\ue721", "答题"),
-                                ("online", "\ue774", "试卷"),
-                                ("history", "\ue81c", "历史记录"),
-                                ("bank", "\ue8f1", "题库"),
-                                ("settings", "\ue713", "设置"),
-                                ("about", "\ue946", "关于")):
+        _PAPER_SUB = (("online", "在线答题"), ("hist", "我的试卷"),
+                      ("dash", "作答统计"), ("compose", "新建试卷"))
+        for key, icon, text in (("home", "\ue721", "截屏搜题"),
+                                ("online", "\ue774", "试卷中心"),
+                                ("history", "\ue81c", "搜题记录"),
+                                ("bank", "\ue8f1", "本地题库"),
+                                ("settings", "\ue713", "账号与设置"),
+                                ("about", "\ue946", "关于 Knowlib")):
             b = QPushButton(text)
             b.setIcon(glyph_icon(icon, NAV_TINT.get(key, self.theme["text"]), 16))
             b.setProperty("key", key)
@@ -5229,7 +5791,7 @@ class MainWindow(QWidget):
                     self.nav_sub[sk] = sb
 
         sl.addStretch(1)
-        self.btn_collapse = QPushButton("收起主界面")
+        self.btn_collapse = QPushButton("收起侧边栏")
         self.btn_collapse.setObjectName("navItem")
         self.btn_collapse.setIcon(glyph_icon("\ue7b8", self.theme["text"], 15))
         self.btn_collapse.setIconSize(QSize(15, 15))
@@ -5266,9 +5828,13 @@ class MainWindow(QWidget):
         lay_home.setContentsMargins(0, 0, 0, 0)
         lay_home.setSpacing(14)
 
-        title = QLabel("答题")
+        title = QLabel("截屏搜题")
         title.setObjectName("pageTitle")
         lay_home.addWidget(title)
+        subtitle = QLabel("框选题目区域或选择要识别的窗口，点「开始」自动搜题；也可以点「立即识别」只搜一次。")
+        subtitle.setObjectName("sub")
+        subtitle.setWordWrap(True)
+        lay_home.addWidget(subtitle)
 
         # 状态卡片
         card = QFrame()
@@ -5394,7 +5960,7 @@ class MainWindow(QWidget):
         self._sync_timer = QTimer(self)
         self._sync_timer.setInterval(10 * 60 * 1000)
         self._sync_timer.timeout.connect(self._auto_sync)
-        if self.cfg.get("sync_auto", True) and (self.cfg.get("sync_code") or "").strip():
+        if self.cfg.get("sync_auto", True) and (self.cfg.get("account_token") or "").strip():
             QTimer.singleShot(3500, self._auto_sync)
             self._sync_timer.start()
 
@@ -5762,7 +6328,7 @@ class MainWindow(QWidget):
     def _auto_sync(self):
         if not self.cfg.get("sync_auto", True):
             return
-        if not (self.cfg.get("sync_code") or "").strip():
+        if not (self.cfg.get("account_token") or "").strip():
             return
         if self._sync_th is not None and self._sync_th.isRunning():
             return
@@ -5784,17 +6350,55 @@ class MainWindow(QWidget):
 
     @safe_slot
     def _on_sync_done(self, r):
+        if r.get("need_login"):
+            for k in ("account_token", "account_user"):
+                self.cfg.pop(k, None)
+            try:
+                config_store.save(self.cfg)
+            except Exception:
+                pass
+            self._refresh_account_views(r.get("msg") or "登录已失效，请重新登录")
+            self.add_log("云同步失败：" + (r.get("msg") or "登录已失效"))
+            return
         if r.get("ok"):
             self.cfg["sync_last"] = time.strftime("%m-%d %H:%M 已同步")
+            if "papers" in r:
+                self.cfg["papers"] = r.get("papers") or {}
+            if "fav" in r:
+                self.cfg["account_fav"] = r.get("fav") or []
             if r.get("devices"):
                 self.cfg["sync_devices"] = r.get("devices")
             try:
                 config_store.save(self.cfg)
             except Exception:
                 pass
+            self._refresh_account_views(r.get("msg") or self.cfg["sync_last"])
             self.add_log("云同步：" + (r.get("msg") or "完成"))
         else:
             self.add_log("云同步失败：" + (r.get("msg") or "未知原因"))
+
+    def _refresh_account_views(self, msg=None):
+        """把最新的账号/试卷/收藏写回设置页和试卷页。"""
+        ps = getattr(self, "page_settings", None)
+        if ps is not None:
+            try:
+                ps.cfg = dict(self.cfg)
+                ps._refresh_account_ui(msg)
+                ps.refresh_devices()
+            except Exception:
+                pass
+        pp = getattr(self, "page_paper", None)
+        if pp is not None and hasattr(pp, "reload_hist"):
+            try:
+                pp.reload_hist()
+            except Exception:
+                pass
+            dash = getattr(pp, "dash", None)
+            if dash is not None and hasattr(dash, "_reload_papers"):
+                try:
+                    dash._reload_papers()
+                except Exception:
+                    pass
 
     # -------- 状态
     @safe_slot
@@ -5846,29 +6450,62 @@ class MainWindow(QWidget):
     def setup_hotkeys(self):
         self.hotkey.connect(self._on_hotkey)  # 跨线程：热键线程 → Qt 主线程
         try:
-            from pynput import keyboard as pk
+            from pynput import keyboard as pk, mouse as pm
             hks = dict(self.cfg.get("hotkeys") or {})
-            keymap = {}
+
+            keymap, charm = {}, {}
+            mousemap = {}
             for action, kn in hks.items():
-                k = getattr(pk.Key, str(kn).lower(), None)
+                kn = str(kn or "").strip()
+                if not kn:
+                    continue
+                low = kn.lower()
+                if low.startswith("mouse"):
+                    try:
+                        n = int(low[5:])
+                    except Exception:
+                        continue
+                    if n == 4:
+                        mousemap[pm.Button.x1] = action
+                    elif n == 5:
+                        mousemap[pm.Button.x2] = action
+                    continue
+                k = getattr(pk.Key, low, None)
                 if k is not None:
                     keymap[k] = action
+                elif len(kn) == 1:
+                    charm[kn.lower()] = action
 
             def on_press(key):
                 name = keymap.get(key)
+                if not name and isinstance(key, pk.KeyCode):
+                    ch = getattr(key, "char", None)
+                    if ch:
+                        name = charm.get(ch.lower())
                 if name:
                     self.hotkey.emit(name)
 
-            if getattr(self, "_listener", None) is not None:
-                try:
-                    self._listener.stop()
-                except Exception:
-                    pass
+            def on_click(x, y, button, pressed):
+                if not pressed:
+                    return
+                name = mousemap.get(button)
+                if name:
+                    self.hotkey.emit(name)
+
+            for attr in ("_listener", "_mouse_listener"):
+                old = getattr(self, attr, None)
+                if old is not None:
+                    try:
+                        old.stop()
+                    except Exception:
+                        pass
             self._listener = pk.Listener(on_press=on_press)
             self._listener.daemon = True
             self._listener.start()
-            shown = "/".join(hks.get(a, "?") for a, _ in
-                             (("region", 0), ("pause", 0), ("shot", 0), ("again", 0), ("overlay", 0)))
+            self._mouse_listener = pm.Listener(on_click=on_click)
+            self._mouse_listener.daemon = True
+            self._mouse_listener.start()
+            shown = " · ".join("%s=%s" % (lb, hks.get(a, "-")) for a, lb in HOTKEY_ITEMS)
             self.add_log(f"热键已注册：{shown}")
         except Exception as e:
             self.add_log(f"热键注册失败：{e}")
@@ -5876,6 +6513,11 @@ class MainWindow(QWidget):
     # -------- 设置
     def open_settings(self):
         self.page_settings.cfg = dict(self.cfg)
+        try:
+            self.page_settings._refresh_account_ui()
+            self.page_settings.refresh_devices()
+        except Exception:
+            pass
         self.show_page("settings")
 
     # -------- 区域
@@ -6112,6 +6754,7 @@ class MainWindow(QWidget):
     @safe_slot
     def _on_answer(self, full, cost):
         trace("answer start len=%d" % len(full or ""))
+        trace("answer text=%r" % (full or "")[:180])
         full = self._ensure_answer_option(full or "")
         # 题库命中 / 非流式返回时没有任何 delta，这里补齐，否则答案窗只显示「…」
         if (getattr(self.overlay, "_full", "") or "") != (full or ""):
@@ -6203,7 +6846,7 @@ class MainWindow(QWidget):
             b.setText("" if self._side_collapsed else self._nav_text.get(k, ""))
             b.setToolTip(self._nav_text.get(k, ""))
             b.setStyleSheet("QPushButton#navItem{text-align:center;padding:8px 0;}" if self._side_collapsed else "")
-        self.btn_collapse.setText("»" if self._side_collapsed else "收起主界面")
+        self.btn_collapse.setText("»" if self._side_collapsed else "收起侧边栏")
         self.btn_collapse.setToolTip("展开左侧导航" if self._side_collapsed else "收起左侧导航（只留图标）")
         try:
             self.btn_update.setText("" if self._side_collapsed else "发现新版本")

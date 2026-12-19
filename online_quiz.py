@@ -66,11 +66,14 @@ def _judge_key(ans):
 
 
 def normalize(doc):
-    """统一成 [{type,type_name,stem,options[(k,txt)],answer,analysis,score}]"""
-    out = []
-    for q in (doc.get("questions") or []):
+    """统一成 [{type,type_name,stem,options[(k,txt)],answer,analysis,score}]。
+
+    分卷试卷（doc.papers）按卷序把所有题目摊平，方便整卷加入题库；
+    页面上仍然按 PAPERS[].questions 分卷显示。
+    """
+    def one(q):
         if not isinstance(q, dict):
-            continue
+            return None
         t = str(q.get("type") or "").lower()
         opts = []
         for o in (q.get("options") or []):
@@ -85,7 +88,7 @@ def normalize(doc):
         if t == "judge" and not ans:
             ans = "正确" if ("（对）" in stem or "(对)" in stem) else (
                 "错误" if ("（错）" in stem or "(错)" in stem) else "")
-        out.append({
+        return {
             "type": t,
             "type_name": str(q.get("typeName") or _TYPE_CN.get(t, "")),
             "stem": stem,
@@ -93,7 +96,28 @@ def normalize(doc):
             "answer": ans,
             "analysis": str(q.get("analysis") or "").strip(),
             "score": float(q.get("score") or 0),
-        })
+        }
+
+    out = []
+    papers = doc.get("papers")
+    if isinstance(papers, list) and papers:
+        for pi, p in enumerate(papers):
+            if not isinstance(p, dict):
+                continue
+            name = str(p.get("name") or p.get("title") or "").strip()
+            for qi, q in enumerate(p.get("questions") or []):
+                r = one(q)
+                if r is None:
+                    continue
+                r["paper_index"] = pi
+                r["paper_name"] = name
+                r["paper_question_index"] = qi
+                out.append(r)
+        return out
+    for q in (doc.get("questions") or []):
+        r = one(q)
+        if r is not None:
+            out.append(r)
     return out
 
 

@@ -101,7 +101,7 @@ def load_paper(view, doc):
 def current_index(view, cb):
     """取网页里当前题号（0 起）。"""
     view.page().runJavaScript(
-        "try{ (typeof i==='number') ? i : -1 }catch(e){ -1 }", cb)
+        "(function(){try{ if(window.__KLPC__){ if(typeof PAPERS!=='undefined' && typeof PAPER==='number'){ var off=0; for(var j=0;j<PAPER;j++) off+=((PAPERS[j]&&PAPERS[j].questions)||[]).length; return off+(typeof cur==='number'?cur:-1); } return (typeof cur==='number') ? cur : -1; } return (typeof i==='number') ? i : -1 }catch(e){ return -1 }})()", cb)
 
 
 _SAVE_JS = r"""

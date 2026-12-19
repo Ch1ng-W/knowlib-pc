@@ -14,7 +14,7 @@ from PyQt5.QtGui import QFont, QPagedPaintDevice, QPdfWriter, QTextDocument
 from PyQt5.QtCore import QSizeF
 
 # 章节顺序（按哥哥的模板；判断题没有就不出这一节）
-TYPE_ORDER = ["选择题", "判断题", "填空题", "简答题", "计算题"]
+TYPE_ORDER = ["选择题", "多选题", "判断题", "填空题", "简答题", "计算题"]
 
 _NOISE_LINES = re.compile(
     r"^(提交成功|已提交|提交|开始|停止|识别|设置|确定|取消|上一题|下一题|返回|"
@@ -23,7 +23,7 @@ _NOISE_LINES = re.compile(
 _CUT_MARKERS = ("本题得分", "正确答案", "查看解析", "可乱序作答", "区分大小写",
                 "输入答案", "我的答案", "参考答案")
 _NUM_HEAD = re.compile(r"^\s*[（(]?\s*\d+\s*[.、．)）]\s*")
-_OPT_HEAD = re.compile(r"^\s*([A-D])\s*[.、．:：)）]?\s*(.*)$")
+_OPT_HEAD = re.compile(r"^\s*([A-Z])\s*[.、．:：)）]?\s*(.*)$")
 _JUNK_LIST = re.compile(r"^[I|丨l]?\s*\d{1,2}\s*[、.．]?\s*[^\s]{0,6}$")
 
 _FAIL_RE = re.compile(
@@ -36,6 +36,14 @@ _UI_WORDS = ("提交成功", "按住题目", "开始识别", "停止识别", "�
 
 
 # ---------------------------------------------------------------- 题型识别
+def _is_multi_choice(t, answer):
+    """题型是选择题、且答案里有 ≥2 个 A-H 字母 → 多选题。"""
+    if t != "选择题":
+        return False
+    n = len([c for c in str(answer or "").upper() if "A" <= c <= "Z"])
+    return n > 1
+
+
 def detect_type(q_text, answer=""):
     t = (q_text or "")
     a = (answer or "").strip()
@@ -60,8 +68,32 @@ def detect_type(q_text, answer=""):
 
 
 # ---------------------------------------------------------------- 文本清洗
+_HTML_ENT = [("&nbsp;", " "), ("&lt;", "<"), ("&gt;", ">"),
+             ("&quot;", '"'), ("&#39;", "'"), ("&amp;", "&")]
+
+
+def _strip_html(s):
+    """清掉题干里混进来的 HTML（选项排版 div/span、复制带出的标签），只保留文字。"""
+    if not s:
+        return ""
+    t = str(s)
+    for a, b in _HTML_ENT:
+        t = t.replace(a, b)
+    t = re.sub(r"<\s*br\s*/?\s*>", "\n", t, flags=re.I)
+    # 排版/块级标签 -> 换行（这样 <span>A. 1</span><span>B. 2</span> 会拆成两行，选项能识别）
+    t = re.sub(r"<(?:/\s*)?(?:div|span|p|li|tr|td|th|tbody|thead|table|ul|ol|dl|dt|dd|"
+               r"section|article|blockquote|center|h[1-6])\b[^>]{0,300}>", "\n", t, flags=re.I)
+    # 行内样式标签 -> 直接去掉
+    t = re.sub(r"<(?:/\s*)?(?:b|i|u|em|strong|font|a|sup|sub|code|pre|img|hr)\b[^>]{0,300}>",
+               "", t, flags=re.I)
+    # 不做"任意标签"兜底：会误伤数学里的 a < b ／ c > d
+    lines = [re.sub(r"[ \t]{2,}", " ", ln).strip() for ln in t.split("\n")]
+    return "\n".join([ln for ln in lines if ln])
+
+
 def _prepare_lines(q_text):
     """清洗行：去界面文字 / 分值 / 题号 / 候选字乱码（保留 A/B/C/D 字母行）。"""
+    q_text = _strip_html(q_text)
     out = []
     for raw in (q_text or "").replace("\r", "").split("\n"):
         ln = raw.strip()
@@ -266,6 +298,8 @@ def build_md(items, title="Knowlib 题库导出", with_answer=True, subject=""):
         q = it.get("q_text", "")
         a = it.get("answer", "")
         t = it.get("qtype") or detect_type(q, a)
+        if _is_multi_choice(t, a):
+            t = "多选题"
         if t not in buckets:
             t = "简答题"
         buckets[t].append(it)
@@ -275,7 +309,7 @@ def build_md(items, title="Knowlib 题库导出", with_answer=True, subject=""):
     out += [meta, ""]
 
     idx = 0
-    cn = ["一", "二", "三", "四", "五"]
+    cn = ["一", "二", "三", "四", "五", "六"]
     sec = 0
     for t in TYPE_ORDER:
         group = buckets[t]
@@ -283,6 +317,7 @@ def build_md(items, title="Knowlib 题库导出", with_answer=True, subject=""):
             continue
         out += [f"## {cn[sec]}、{t}", ""]
         sec += 1
+        idx = 0  # 每节重新编号（和手写试卷一致）
         for it in group:
             idx += 1
             stem, opts = parse_options(it.get("q_text", ""))
@@ -337,6 +372,8 @@ def build_html(items, title="Knowlib 题库导出", with_answer=True):
         q = it.get("q_text", "")
         a = it.get("answer", "")
         t = it.get("qtype") or detect_type(q, a)
+        if _is_multi_choice(t, a):
+            t = "多选题"
         buckets.setdefault(t if t in buckets else "简答题", []).append(it)
 
     css = """
@@ -358,7 +395,7 @@ def build_html(items, title="Knowlib 题库导出", with_answer=True):
                 f"共 {len(items)} 题 · Knowlib 题库</div>")
 
     idx = 0
-    cn = ["一", "二", "三", "四", "五"]
+    cn = ["一", "二", "三", "四", "五", "六"]
     sec = 0
     for t in TYPE_ORDER:
         group = buckets.get(t) or []
@@ -366,6 +403,7 @@ def build_html(items, title="Knowlib 题库导出", with_answer=True):
             continue
         html.append(f"<h2>{cn[sec]}、{t}</h2>")
         sec += 1
+        idx = 0
         for it in group:
             idx += 1
             stem, opts = parse_options(it.get("q_text", ""))

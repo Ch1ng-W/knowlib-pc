@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""cloud_sync.py —— Knowlib 跨端同步（同步码 + 写入密钥）。
+"""cloud_sync.py —— Knowlib 跨端同步（邮箱账号；旧同步码保留为兼容函数）。
 
 数据放 knowlib.fun：
   q  题库（key = 题目 norm，天然去重）
@@ -20,14 +20,16 @@ import config_store
 import question_bank as qbank
 
 BASE = "https://knowlib.fun"
-UA = "KnowlibPC/1.0 (+https://knowlib.fun)"
+UA = "KnowlibPC/%s (+https://knowlib.fun)" % config_store.APP_VERSION
 
 
-def _req(method, path, obj=None, timeout=20):
+def _req(method, path, obj=None, timeout=20, token=""):
     data = None if obj is None else json.dumps(obj, ensure_ascii=False).encode("utf-8")
+    headers = {"Content-Type": "application/json; charset=utf-8", "User-Agent": UA}
+    if token:
+        headers["Authorization"] = "Bearer " + str(token)
     req = urllib.request.Request(BASE + path, data=data, method=method,
-                                 headers={"Content-Type": "application/json; charset=utf-8",
-                                          "User-Agent": UA})
+                                 headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.status, json.loads(r.read().decode("utf-8", "replace"))
@@ -298,10 +300,21 @@ def _device_info():
             pass
     try:
         import platform
-        osname = "Windows" if platform.system().lower().startswith("win") else platform.system()
+        sysname = platform.system()
+        if sysname.lower().startswith("win"):
+            try:
+                _build = int(str(platform.version()).split(".")[-1])
+                osname = "Windows 11" if _build >= 22000 else "Windows " + platform.release()
+            except Exception:
+                osname = "Windows"
+        elif sysname == "Darwin":
+            osname = "macOS"
+        else:
+            osname = sysname
     except Exception:
         osname = ""
-    return {"id": did, "name": name, "os": osname}
+    return {"id": did, "name": name, "os": osname,
+            "client": "Knowlib 电脑端", "version": config_store.APP_VERSION}
 
 
 # ---------------------------------------------------------------- 同步
@@ -331,15 +344,15 @@ def sync_local_wins(cfg=None):
             marked += 1
     if marked:
         save_qtombs(tombs)
-    r = sync_now(cfg)
+    r = sync_legacy(cfg)
     r["marked"] = marked
     if r.get("ok"):
         r["msg"] = "已按本地题库为准：清掉云端 %d 道多余题目；%s" % (marked, r.get("msg") or "")
     return r
 
 
-def sync_now(cfg=None):
-    """双向同步一次。返回 dict(ok, added, updated, hist_added, sent, msg)。"""
+def sync_legacy(cfg=None):
+    """旧「同步码 + 写入密钥」双向同步（仅兼容保留，界面不再使用）。"""
     cfg = cfg or config_store.load()
     code = (cfg.get("sync_code") or "").strip()
     key = (cfg.get("sync_key") or "").strip()
@@ -427,3 +440,189 @@ def sync_now(cfg=None):
                 + (("、历史删除 %d" % hist_deleted) if hist_deleted else "")
                 + (("、题库删除 %d" % q_deleted) if q_deleted else "")),
     }
+
+
+def sync_now(cfg=None):
+    """邮箱账号双向同步一次。
+
+    端点：GET/POST /api/account/sync（Authorization: Bearer <account_token>）。
+    同步内容：题库 q、搜题记录 h、我发布的试卷 p；响应同时带回账号收藏 fav 与设备列表。
+    返回 dict(ok, added, updated, hist_added, hist_deleted, papers, fav, devices, msg)。
+    """
+    cfg = cfg or config_store.load()
+    token = (cfg.get("account_token") or "").strip()
+    if not token:
+        return {"ok": False, "need_login": True, "msg": "请先用邮箱验证码登录 Knowlib 账号（设置 → 设备）"}
+
+    qloc = qbank.export_sync()
+    hloc = local_history()
+    papers = []
+    for c, info in (cfg.get("papers") or {}).items():
+        papers.append({"code": c, "title": info.get("title") or "", "t": int(info.get("t") or 0),
+                       "key": info.get("key") or ""})
+
+    tombs = prune_tombs(load_tombs())
+    if tombs:
+        save_tombs(tombs)
+    hsend = list(hloc)
+    for _tid, _tt in tombs.items():
+        hsend.append({"id": _tid, "t": int(_tt or 0), "del": True})
+    qtombs = prune_tombs(load_qtombs())
+    if qtombs:
+        save_qtombs(qtombs)
+    qsend = list(qloc)
+    for _nk, _nt in qtombs.items():
+        qsend.append({"k": _nk, "t": int(_nt or 0), "del": True})
+
+    st, remote = _req("GET", "/api/account/sync", token=token, timeout=60)
+    if st == 401 or ("未登录" in str(remote.get("message") or "")):
+        return {"ok": False, "need_login": True, "msg": "登录已失效，请重新登录"}
+    if st != 200 or not remote.get("ok"):
+        return {"ok": False, "msg": remote.get("message") or "拉取失败（%s）" % st}
+
+    q_deleted = apply_remote_q_deletes(remote.get("qd"), qtombs)
+    qtombs = prune_tombs(load_qtombs())
+    q_remote = _filter_deleted(remote.get("q") or [], qtombs)
+    added, updated = qbank.apply_remote(q_remote)
+    hist_deleted = apply_remote_deletes(remote.get("hd"))
+
+    counts = {"q": len(qloc), "h": len(hloc), "p": len(papers),
+              "fav": len(cfg.get("account_fav") or [])}
+    st2, res = _req("POST", "/api/account/sync",
+                    {"q": qsend, "h": hsend, "p": papers, "device": _device_info(),
+                     "counts": counts},
+                    token=token, timeout=60)
+    if st2 == 401 or ("未登录" in str(res.get("message") or "")):
+        return {"ok": False, "need_login": True, "msg": "登录已失效，请重新登录"}
+    if st2 != 200 or not res.get("ok"):
+        return {"ok": False, "msg": res.get("message") or "上传失败（%s）" % st2}
+
+    q_deleted += apply_remote_q_deletes(res.get("qd"), qtombs)
+    qtombs = prune_tombs(load_qtombs())
+    added2, updated2 = qbank.apply_remote(_filter_deleted(res.get("q") or [], qtombs))
+    hist_added = merge_history(res.get("h") or [])
+    hist_deleted += apply_remote_deletes(res.get("hd"))
+
+    papers_map = {}
+    got_p_papers = isinstance(res.get("p"), list)
+    local_papers = dict(config_store.load().get("papers") or {})
+    for it in (res.get("p") or []):
+        c = str(it.get("code") or "")
+        if not c:
+            continue
+        papers_map[c] = {"key": it.get("key") or "", "title": it.get("title") or "",
+                         "t": int(it.get("t") or it.get("ts") or 0)}
+    # 账号同步是合并，不是覆盖：本地独有的试卷保留，两边都有的取较新的标题/时间并保留密钥
+    for c, info in local_papers.items():
+        if not isinstance(info, dict):
+            continue
+        old = papers_map.get(c)
+        if old is None:
+            papers_map[c] = {"key": info.get("key") or "", "title": info.get("title") or "",
+                             "t": int(info.get("t") or 0)}
+        else:
+            use_local = int(info.get("t") or 0) > int(old.get("t") or 0)
+            old["key"] = old.get("key") or info.get("key") or ""
+            if use_local:
+                old["title"] = info.get("title") or old.get("title") or ""
+                old["t"] = int(info.get("t") or old.get("t") or 0)
+
+    favs = []
+    seen_fav = set()
+    fav_src = res.get("fav") if "fav" in res else remote.get("fav")
+    old_fav_titles = {}
+    for f in (config_store.load().get("account_fav") or []):
+        if isinstance(f, dict) and f.get("code") and f.get("title"):
+            old_fav_titles[f["code"]] = f["title"]
+    for it in (fav_src or []):
+        c = str(it.get("code") or it.get("key") or "")
+        if not c or c in seen_fav:
+            continue
+        seen_fav.add(c)
+        favs.append({"code": c, "title": it.get("title") or old_fav_titles.get(c) or "",
+                     "url": it.get("url") or ("/s/" + c), "ts": int(it.get("ts") or 0)})
+
+    try:
+        cfg2 = config_store.load()
+        if got_p_papers:
+            cfg2["papers"] = papers_map
+        if fav_src is not None:
+            cfg2["account_fav"] = favs
+        logins = res.get("logins") if isinstance(res.get("logins"), list) else remote.get("logins")
+        if isinstance(logins, list):
+            cfg2["account_logins"] = logins
+        cfg2["sync_last"] = time.strftime("%m-%d %H:%M 已同步")
+        config_store.save(cfg2)
+    except Exception:
+        pass
+
+    return {
+        "ok": True,
+        "added": added + added2,
+        "updated": updated + updated2,
+        "hist_added": hist_added,
+        "hist_deleted": hist_deleted,
+        "papers_got": len(papers_map),
+        "papers": papers_map,
+        "fav": favs,
+        "logins": list(logins or []),
+        "devices": list((res.get("dev") or {}).values()),
+        "sent": len(qloc),
+        "total": len(res.get("q") or []),
+        "q_deleted": q_deleted,
+        "msg": ("同步完成：题库新增 %d、更新 %d、历史 +%d、试卷 %d、收藏 %d"
+                % (added + added2, updated + updated2, hist_added, len(papers_map), len(favs))
+                + (("、历史删除 %d" % hist_deleted) if hist_deleted else "")
+                + (("、题库删除 %d" % q_deleted) if q_deleted else "")),
+    }
+
+
+def fav_add(code, title=""):
+    """把一份试卷收藏到当前登录账号。"""
+    cfg = config_store.load()
+    token = (cfg.get("account_token") or "").strip()
+    if not token:
+        return {"ok": False, "message": "login required"}
+    st, j = _req("POST", "/api/account/fav", {"code": str(code or "")}, token=token)
+    if st == 401 or not j.get("ok"):
+        return {"ok": False, "message": j.get("message") or "收藏失败（%s）" % st}
+    _store_fav_response(j, str(code or ""), str(title or ""))
+    return j
+
+
+def fav_del(code):
+    """从当前登录账号的收藏中移除一份试卷。"""
+    cfg = config_store.load()
+    token = (cfg.get("account_token") or "").strip()
+    if not token:
+        return {"ok": False, "message": "login required"}
+    st, j = _req("POST", "/api/account/fav-del", {"code": str(code or "")}, token=token)
+    if st == 401 or not j.get("ok"):
+        return {"ok": False, "message": j.get("message") or "取消收藏失败（%s）" % st}
+    _store_fav_response(j)
+    return j
+
+
+def _store_fav_response(j, added_code="", added_title=""):
+    """账号收藏接口返回 {list:[code,key,url,ts]}，统一成本地使用的 {code,title,url,ts}。"""
+    src = j.get("fav") if isinstance(j.get("fav"), list) else j.get("list")
+    if not isinstance(src, list):
+        return
+    cfg = config_store.load()
+    old_title = {}
+    for f in (cfg.get("account_fav") or []):
+        if isinstance(f, dict) and f.get("code") and f.get("title"):
+            old_title[f["code"]] = f["title"]
+    papers = cfg.get("papers") if isinstance(cfg.get("papers"), dict) else {}
+    out = []
+    for it in src:
+        c = str(it.get("code") or it.get("key") or "") if isinstance(it, dict) else str(it or "")
+        if not c:
+            continue
+        paper = papers.get(c) if isinstance(papers.get(c), dict) else {}
+        title = (it.get("title") or old_title.get(c) or paper.get("title")
+                 or (added_title if c == added_code else "") or "")
+        out.append({"code": c, "title": title,
+                    "url": it.get("url") or ("/s/" + c), "ts": int(it.get("ts") or 0)})
+    cfg["account_fav"] = out
+    config_store.save(cfg)
