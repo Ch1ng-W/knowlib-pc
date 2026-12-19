@@ -1569,8 +1569,9 @@ render();
     var note=document.getElementById('fbNote').value.trim();
     if(note===''){alert('写点什么再提交吧～');return;}
     var q=(typeof Q!=='undefined'&&Q[i])?Q[i]:null;
+    var pId=''; try{ if(typeof curPaper==='function'&&curPaper()) pId=String(curPaper().id||''); }catch(e){}
     var body={code:C,fromName:document.getElementById('fbName').value.trim(),
-      qIndex:(typeof i==='number'?i:0),
+      qIndex:(typeof i==='number'?i:0), paperId:pId,
       examTitle:(typeof DATA!=='undefined'&&DATA.title)?DATA.title:'',
       qTitle:q?plain(q.stem).slice(0,120):'', note:note,
       patch:q?JSON.stringify({type:q.type,stem:q.stem,answer:q.answer,analysis:q.analysis,score:q.score}):''};

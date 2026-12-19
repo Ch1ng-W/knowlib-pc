@@ -1,0 +1,296 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>试卷反馈 · Knowlib</title>
+<link rel="icon" href="/favicon.png" />
+<link rel="stylesheet" href="/nav.css?v=20261215c" />
+<style>
+:root{--bg:#f4f6fb;--card:#fff;--fg:#162033;--fg2:#667085;--line:#dfe5ef;--accent:#0A84FF;--soft:rgba(10,132,255,.08);--ok:#1c9b5a;--warn:#b54708;--shadow:0 10px 30px rgba(20,40,90,.08)}
+@media (prefers-color-scheme:dark){:root{--bg:#0b0d12;--card:#151922;--fg:#edf1f7;--fg2:#98a2b3;--line:#2a3240;--soft:rgba(10,132,255,.16);--ok:#5bd69a;--warn:#ffb86b;--shadow:0 10px 30px rgba(0,0,0,.25)}}
+*{box-sizing:border-box}
+html,body{max-width:100%;overflow-x:hidden}
+body{margin:0;background:var(--bg);color:var(--fg);font-family:-apple-system,BlinkMacSystemFont,"HarmonyOS Sans SC","PingFang SC","Microsoft YaHei",sans-serif;line-height:1.65}
+.wrap{max-width:1200px;margin:0 auto;padding:22px 16px 60px}
+header h1{font-size:1.45rem;margin:0 0 4px}
+header p{margin:0 0 16px;color:var(--fg2);font-size:.9rem}
+.card,.list-panel,.editor{background:var(--card);border:1px solid var(--line);border-radius:16px;box-shadow:var(--shadow)}
+.empty{color:var(--fg2);font-size:.9rem;text-align:center;padding:34px 18px}
+.gate{text-align:center;padding:34px 18px}
+.gate h2{margin:0 0 6px;font-size:1.1rem}
+.gate p{margin:0 0 16px;color:var(--fg2);font-size:.9rem}
+.toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px}
+.tabs{display:inline-flex;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:3px;gap:2px}
+.tab{border:0;background:transparent;color:var(--fg2);font:inherit;font-size:.86rem;padding:6px 12px;border-radius:9px;cursor:pointer;white-space:nowrap}
+.tab.on{background:var(--soft);color:var(--accent);font-weight:700}
+.tab b{font-weight:700;margin-left:2px}
+.btn{font:inherit;font-size:.86rem;border:1px solid var(--line);border-radius:10px;padding:7px 13px;background:var(--card);color:var(--fg);cursor:pointer}
+.btn:hover{border-color:var(--accent)}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:700}
+.btn.ghost{background:transparent}
+.btn:disabled{opacity:.5;cursor:default}
+a{color:var(--accent)}
+.btnlink{display:inline-block;text-decoration:none}
+.status{font-size:.82rem;color:var(--fg2);min-width:0;flex:1;text-align:right}
+.status.ok{color:var(--ok)}
+.status.err{color:#d92d20}
+.layout{display:grid;grid-template-columns:330px minmax(0,1fr);gap:14px;align-items:start}
+.list-panel{padding:8px;max-height:calc(100vh - 170px);overflow:auto}
+.item{width:100%;display:block;text-align:left;background:transparent;border:1px solid transparent;border-radius:12px;padding:10px 11px;margin-bottom:4px;font:inherit;color:var(--fg);cursor:pointer}
+.item:hover{background:var(--soft)}
+.item.active{border-color:var(--accent);background:var(--soft)}
+.item.done{opacity:.62}
+.item .ititle{display:flex;align-items:center;gap:6px;font-weight:700;font-size:.9rem;line-height:1.45}
+.item .ititle span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.item .imeta{color:var(--fg2);font-size:.76rem;margin-top:2px}
+.item .inote{font-size:.82rem;margin-top:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pill{font-size:.68rem;border-radius:999px;padding:1px 7px;white-space:nowrap;flex:none;border:1px solid var(--line);color:var(--fg2);font-weight:600}
+.pill.pending{color:var(--accent);border-color:rgba(10,132,255,.35);background:var(--soft)}
+.pill.done{color:var(--ok);border-color:rgba(52,199,89,.35)}
+.editor{padding:18px 20px;max-height:calc(100vh - 140px);overflow:auto}
+.ed-head h2{margin:0 0 4px;font-size:1.12rem;line-height:1.5}
+.ed-meta{color:var(--fg2);font-size:.8rem;display:flex;flex-wrap:wrap;gap:6px 12px;margin-bottom:8px}
+.ed-meta span{margin-right:12px}
+.fbnote{background:var(--soft);border-left:3px solid var(--accent);border-radius:8px;padding:9px 12px;font-size:.9rem;margin:10px 0 14px;white-space:pre-wrap;word-break:break-word}
+label.fl{display:block;font-size:.8rem;color:var(--fg2);font-weight:700;margin:12px 0 5px}
+textarea,input[type=text]{width:100%;font:inherit;font-size:.92rem;color:var(--fg);background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:9px 11px;outline:none;resize:vertical}
+textarea:focus,input[type=text]:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--soft)}
+textarea{line-height:1.65}
+.opt-row{display:flex;align-items:center;gap:8px;margin-bottom:6px}
+.opt-label{width:22px;flex:none;font-weight:700;color:var(--fg2);font-size:.86rem}
+.opt-row input{flex:1;min-width:0}
+.actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:16px}
+.actions .edstatus{font-size:.82rem;color:var(--fg2);flex:1;min-width:150px}
+.hide{display:none!important}
+@media (max-width:860px){
+  .layout{grid-template-columns:minmax(0,1fr)}
+  .list-panel{max-height:300px}
+  .editor{max-height:none}
+  .status{flex-basis:100%;text-align:left}
+}
+@media (max-width:480px){
+  .wrap{padding:14px 10px 48px}
+  .editor{padding:14px}
+  .item{padding:9px}
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>📮 试卷反馈</h1>
+    <p>查看同学在网页和 App 提交的题目反馈，直接修改题干、选项、答案和解析；保存后会立即发布，制卷人和作答者都会读到新内容。</p>
+  </header>
+
+  <div id="gate" class="card gate hide">
+    <h2>请先登录 Knowlib 账号</h2>
+    <p id="gateMsg">登录账号后会按账号汇总你发布的全部试卷反馈，不再依赖这台设备的本地记录。</p>
+    <a class="btnlink btn primary" href="/account.html?next=/inbox.html">去登录 / 注册</a>
+  </div>
+
+  <div id="app" class="hide">
+    <div class="toolbar">
+      <div class="tabs" id="tabs">
+        <button type="button" class="tab on" data-filter="pending">待处理 <b id="cPending"></b></button>
+        <button type="button" class="tab" data-filter="all">全部 <b id="cAll"></b></button>
+        <button type="button" class="tab" data-filter="done">已处理 <b id="cDone"></b></button>
+      </div>
+      <button type="button" class="btn" id="refresh">刷新反馈</button>
+      <span id="status" class="status"></span>
+    </div>
+    <div class="layout">
+      <section class="list-panel" aria-label="反馈列表"><div id="list"></div></section>
+      <section class="editor" id="editor" aria-label="反馈详情"><div class="empty">从左侧选择一条反馈，查看并修改题目。</div></section>
+    </div>
+  </div>
+</div>
+
+<script src="/nav.js?v=20261219a"></script>
+<script>
+(function(){
+  var TOKEN_KEY = 'knowlib.token';
+  var token = '', items = [], filter = 'pending', cur = null, curOpts = [], flash = '', flashCls = '';
+  function $(id){ return document.getElementById(id); }
+  function esc(s){
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function(c){
+      return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];
+    });
+  }
+  function fmt(t){
+    t = Number(t) || 0;
+    if (!t) return '';
+    var d = new Date(t);
+    function p(n){ return n < 10 ? '0' + n : '' + n; }
+    return (d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+  }
+  function setStatus(t, cls){ var s = $('status'); s.textContent = t || ''; s.className = 'status' + (cls ? ' ' + cls : ''); }
+  function showGate(msg){
+    $('gate').classList.remove('hide'); $('app').classList.add('hide');
+    if (msg) $('gateMsg').textContent = msg;
+  }
+  function api(path, opt, body){
+    opt = opt || {};
+    var headers = {'Content-Type':'application/json'};
+    if (token) headers['Authorization'] = 'Bearer ' + token;
+    return fetch(path, {method: opt.method || 'GET', headers: headers, body: body ? JSON.stringify(body) : undefined})
+      .then(function(r){ return r.json().catch(function(){ return {ok:false,message:'服务器返回异常'}; }); });
+  }
+  function counts(){
+    var pending = 0, done = 0;
+    items.forEach(function(it){ if (it.done) done++; else pending++; });
+    $('cAll').textContent = items.length;
+    $('cPending').textContent = pending;
+    $('cDone').textContent = done;
+  }
+  function renderList(){
+    counts();
+    var arr = items.filter(function(it){
+      return filter === 'all' || (filter === 'done' ? !!it.done : !it.done);
+    });
+    if (!arr.length){
+      $('list').innerHTML = '<div class="empty">' + (filter === 'pending' && items.length ? '没有待处理反馈了 🎉<br><br><button class="btn" type="button" id="seeAll">查看全部反馈</button>' : '暂时没有反馈') + '</div>';
+      var sa = $('seeAll'); if (sa) sa.onclick = function(){ filter = 'all'; syncTabs(); renderList(); };
+      if (cur && arr.indexOf(cur) < 0){ cur = null; renderEditor(); }
+      return;
+    }
+    if (!cur || arr.indexOf(cur) < 0) cur = arr[0];
+    var h = '';
+    arr.forEach(function(it){
+      var title = it.docTitle || it.examTitle || ('试卷 ' + (it.code || ''));
+      var sub = (it.paperName ? it.paperName + ' · ' : '') + '第 ' + ((Number(it.qIndex) || 0) + 1) + ' 题';
+      var who = it.fromName || '匿名用户';
+      h += '<button type="button" class="item' + (it === cur ? ' active' : '') + (it.done ? ' done' : '') + '" data-id="' + esc(it.id) + '">'
+        + '<div class="ititle"><span>' + esc(title) + '</span><span class="pill ' + (it.done ? 'done' : 'pending') + '">' + (it.done ? '已处理' : '待处理') + '</span></div>'
+        + '<div class="imeta">' + esc(sub) + ' · ' + esc(who) + ' · ' + esc(fmt(it.t)) + '</div>'
+        + '<div class="inote">' + esc(it.note || '（未填写说明）') + '</div>'
+        + '</button>';
+    });
+    $('list').innerHTML = h;
+    Array.prototype.forEach.call($('list').querySelectorAll('.item'), function(el){
+      el.onclick = function(){
+        var id = el.getAttribute('data-id');
+        for (var k = 0; k < items.length; k++) if (String(items[k].id) === String(id)) { cur = items[k]; break; }
+        renderList(); renderEditor();
+      };
+    });
+    renderEditor();
+  }
+  function syncTabs(){
+    Array.prototype.forEach.call($('tabs').querySelectorAll('.tab'), function(b){
+      b.classList.toggle('on', b.getAttribute('data-filter') === filter);
+    });
+  }
+  function renderEditor(){
+    var box = $('editor');
+    if (!cur){ box.innerHTML = '<div class="empty">从左侧选择一条反馈，查看并修改题目。</div>'; return; }
+    var q = cur.question || {};
+    var title = cur.docTitle || cur.examTitle || ('试卷 ' + (cur.code || ''));
+    var paper = cur.paperName ? cur.paperName + ' ' : '';
+    var qno = (Number(cur.qIndex) || 0) + 1;
+    curOpts = Array.isArray(q.options) ? q.options.map(function(o){ return {label:String(o.label || ''), text:String(o.text || '')}; }) : [];
+    var h = '<div class="ed-head"><h2>《' + esc(title) + '》 ' + esc(paper) + '第 ' + qno + ' 题</h2>'
+      + '<div class="ed-meta"><span>短码 ' + esc(cur.code || '') + '</span>'
+      + (q.typeName ? '<span>题型 ' + esc(q.typeName) + '</span>' : '')
+      + '<span>来自 ' + esc(cur.fromName || cur.from || '匿名用户') + '</span><span>' + esc(fmt(cur.t)) + '</span>'
+      + '<span class="pill ' + (cur.done ? 'done' : 'pending') + '">' + (cur.done ? '已处理' : '待处理') + '</span></div></div>';
+    if (!q.stem && !q.answer && !q.analysis && !curOpts.length){
+      h += '<div class="fbnote">这条反馈提交时没有附带题目快照，只能查看说明；可以标记为已处理。</div>';
+    }
+    if (cur.note) h += '<div class="fbnote"><b>用户反馈：</b>' + esc(cur.note) + '</div>';
+    if (q.typeName || curOpts.length || q.stem){
+      h += '<label class="fl" for="edStem">题干（可直接修改）</label>';
+      h += '<textarea id="edStem" rows="4">' + esc(q.stem || '') + '</textarea>';
+      if (curOpts.length){
+        h += '<label class="fl">选项</label>';
+        curOpts.forEach(function(o, i){
+          h += '<div class="opt-row"><span class="opt-label">' + esc(o.label) + '.</span><input type="text" id="opt' + i + '" value="' + esc(o.text) + '" /></div>';
+        });
+      }
+      var ans = Array.isArray(q.answer) ? q.answer.join('、') : (q.answer == null ? '' : String(q.answer));
+      h += '<label class="fl" for="edAnswer">参考答案（修改答案会同步更新网页/App 的答案与答案区）</label>';
+      h += '<textarea id="edAnswer" rows="2">' + esc(ans) + '</textarea>';
+      h += '<label class="fl" for="edAnalysis">解析</label>';
+      h += '<textarea id="edAnalysis" rows="4">' + esc(q.analysis || '') + '</textarea>';
+    }
+    h += '<div class="actions">';
+    if (q.typeName || curOpts.length || q.stem || q.answer || q.analysis){
+      h += '<button type="button" class="btn primary" id="saveBtn">保存并发布</button>';
+    }
+    if (cur.done) h += '<button type="button" class="btn" id="reopenBtn">恢复待处理</button>';
+    else h += '<button type="button" class="btn" id="doneBtn">标为已处理</button>';
+    h += '<span class="edstatus" id="edStatus"></span></div>';
+    box.innerHTML = h;
+    if ($('edStatus') && flash) { $('edStatus').textContent = flash; }
+    if ($('saveBtn')) $('saveBtn').onclick = saveEdit;
+    if ($('doneBtn')) $('doneBtn').onclick = function(){ markDone(true); };
+    if ($('reopenBtn')) $('reopenBtn').onclick = function(){ markDone(false); };
+  }
+  function saveEdit(){
+    if (!cur) return;
+    var q = cur.question || {};
+    var patch = {};
+    var stem = $('edStem').value;
+    if (stem !== String(q.stem || '')) patch.stem = stem;
+    var ansOrig = Array.isArray(q.answer) ? q.answer.join('、') : (q.answer == null ? '' : String(q.answer));
+    var ans = $('edAnswer').value;
+    if (ans !== ansOrig){ patch.answer = ans; patch.answerMd = ans; }
+    var ana = $('edAnalysis').value;
+    if (ana !== String(q.analysis || '')) patch.analysis = ana;
+    if (curOpts.length){
+      var opts = [], changed = false;
+      curOpts.forEach(function(o, i){
+        var v = $('opt' + i).value; if (v !== o.text) changed = true;
+        opts.push({label:o.label, text:v});
+      });
+      if (changed) patch.options = opts;
+    }
+    if (!Object.keys(patch).length){ $('edStatus').textContent = '没有修改内容。如果只想关闭反馈，请点「标为已处理」。'; return; }
+    var btn = $('saveBtn'); btn.disabled = true; $('edStatus').textContent = '正在保存并发布…';
+    api('/api/account/reports/edit', {method:'POST'}, {id: cur.id, question: patch}).then(function(j){
+      if (!j || !j.ok){ btn.disabled = false; $('edStatus').textContent = '保存失败：' + ((j && j.message) || '网络错误'); return; }
+      flash = '已保存并发布（版本 ' + ((j.doc && j.doc.v) || '—') + '），网页版和 App 已能读到新内容。'; flashCls = 'ok';
+      load(flash, 'ok');
+    }).catch(function(){ btn.disabled = false; $('edStatus').textContent = '保存失败，请检查网络'; });
+  }
+  function markDone(done){
+    if (!cur) return;
+    $('edStatus').textContent = '正在更新状态…';
+    api('/api/account/reports/done', {method:'POST'}, {ids:[cur.id], done:done}).then(function(j){
+      if (!j || !j.ok){ $('edStatus').textContent = '更新失败：' + ((j && j.message) || '网络错误'); return; }
+      flash = done ? '已标为已处理' : '已恢复为待处理'; flashCls = 'ok';
+      load(flash, 'ok');
+    }).catch(function(){ $('edStatus').textContent = '更新失败，请检查网络'; });
+  }
+  function load(msg, cls){
+    if (!token){ showGate(); return; }
+    $('gate').classList.add('hide'); $('app').classList.remove('hide');
+    setStatus(msg || '加载中…', cls || '');
+    api('/api/account/reports').then(function(j){
+      if (!j || !j.ok){
+        if (j && j.code === 'AUTH_REQUIRED'){ token = ''; try{ localStorage.removeItem(TOKEN_KEY); }catch(e){} showGate('登录已失效，请重新登录后再查看反馈。'); return; }
+        setStatus('加载失败：' + ((j && j.message) || '网络错误'), 'err'); return;
+      }
+      items = j.items || [];
+      var oldId = cur && cur.id;
+      cur = null;
+      if (oldId){ for (var i = 0; i < items.length; i++) if (String(items[i].id) === String(oldId)) { cur = items[i]; break; } }
+      if (items.length) { $('app').classList.remove('hide'); $('gate').classList.add('hide'); }
+      syncTabs(); renderList();
+      if (!msg) setStatus('共 ' + items.length + ' 条反馈，修改保存后会立即发布到网页版和 App。');
+    }).catch(function(){ setStatus('网络异常，请稍后重试', 'err'); });
+  }
+
+  $('tabs').addEventListener('click', function(e){
+    var t = e.target; while (t && t !== this && !t.getAttribute('data-filter')) t = t.parentNode;
+    if (!t || t === this) return;
+    filter = t.getAttribute('data-filter'); syncTabs(); renderList();
+  });
+  $('refresh').onclick = function(){ load(); };
+  try{ token = localStorage.getItem(TOKEN_KEY) || ''; }catch(e){ token = ''; }
+  if (!token){ showGate(); return; }
+  load();
+})();
+</script>
+</body>
+</html>

@@ -198,15 +198,17 @@ def parse_options_inline(text):
     return stem, opts
 
 
-def share(doc, author="", code="", timeout=25):
+def share(doc, author="", code="", timeout=25, token=""):
     payload = json.dumps({
         "doc": json.dumps(doc, ensure_ascii=False),
         "author": author or "",
         "code": code or "",
     }, ensure_ascii=False).encode("utf-8")
+    headers = {"Content-Type": "application/json; charset=utf-8", "User-Agent": UA}
+    if token:
+        headers["Authorization"] = "Bearer " + str(token).strip()
     req = urllib.request.Request(
-        BASE + "/api/doc", data=payload,
-        headers={"Content-Type": "application/json; charset=utf-8", "User-Agent": UA})
+        BASE + "/api/doc", data=payload, headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as r:
         j = json.loads(r.read().decode("utf-8", "replace"))
     if not j.get("ok"):

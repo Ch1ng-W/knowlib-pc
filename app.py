@@ -25,7 +25,7 @@ from PyQt5.QtWidgets import (
     QPlainTextEdit, QDialog, QLineEdit, QComboBox, QFormLayout, QMessageBox,
     QTextBrowser, QCheckBox, QSpinBox, QSizePolicy, QFrame, QMenu, QAction, QGridLayout,
     QListWidget, QListWidgetItem, QSystemTrayIcon, QStyle, QGraphicsDropShadowEffect,
-    QGraphicsOpacityEffect, QStackedWidget, QScrollArea, QSlider, QInputDialog,
+    QGraphicsOpacityEffect, QStackedWidget, QScrollArea, QSlider, QInputDialog, QSplitter,
 )
 
 import config_store
@@ -2165,6 +2165,10 @@ class SettingsPage(QWidget):
         if isinstance(r.get("fav"), list):
             self.cfg["account_fav"] = r.get("fav")
         self._account_persist()
+        try:
+            account_sync.link_identities(token, ["PC-" + (os.environ.get("COMPUTERNAME") or "DEVICE")])
+        except Exception:
+            pass
         self.acc_code.setText("")
         self._refresh_account_ui("登录成功，正在同步本机内容…")
         self.refresh_devices()
@@ -2206,6 +2210,10 @@ class SettingsPage(QWidget):
             cfg_send = config_store.load()
             cfg_send.update(dict(self.cfg))
             cfg_send["papers"] = config_store.load().get("papers") or {}
+            try:
+                account_sync.link_identities(token, ["PC-" + (os.environ.get("COMPUTERNAME") or "DEVICE")])
+            except Exception:
+                pass
             r = cloud_sync.sync_now(cfg_send)
         except Exception as e:
             r = {"ok": False, "msg": "同步出错：%s" % e}
@@ -4176,16 +4184,412 @@ class _DashPanel(QWidget):
         self.view.setHtml("".join(h))
 
 
+class _FeedbackInbox(QWidget):
+    """制卷反馈收件箱：查看用户反馈 → 直接修改题目 → 保存并发布到线上。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._parent = parent
+        self._c = theme_colors(getattr(parent, "theme", LIGHT))
+        self._items = []
+        self._cur = None
+        self._orig = {}
+        self._opt_rows = []
+        self._status_msg = ""
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(8)
+
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        self.summary = QLabel("登录 Knowlib 账号后查看制卷反馈")
+        self.summary.setObjectName("sub")
+        self.summary.setWordWrap(True)
+        top.addWidget(self.summary, 1)
+        self.chk_pending = QCheckBox("只看待处理")
+        self.chk_pending.setChecked(True)
+        self.chk_pending.toggled.connect(self._fill_list)
+        top.addWidget(self.chk_pending)
+        self.btn_refresh = QPushButton("刷新反馈")
+        self.btn_refresh.setCursor(Qt.PointingHandCursor)
+        self.btn_refresh.clicked.connect(self.refresh)
+        top.addWidget(self.btn_refresh)
+        lay.addLayout(top)
+
+        split = QSplitter(Qt.Horizontal, self)
+        split.setChildrenCollapsible(False)
+        split.setHandleWidth(8)
+        self.split = split
+
+        left = QWidget()
+        lv = QVBoxLayout(left)
+        lv.setContentsMargins(0, 0, 0, 0)
+        lv.setSpacing(6)
+        self.list = QListWidget()
+        self.list.setMinimumWidth(210)
+        self.list.setToolTip("选一条反馈查看详情；修改保存后会自动标为已处理")
+        self.list.currentItemChanged.connect(self._on_current)
+        lv.addWidget(self.list, 1)
+        split.addWidget(left)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setStyleSheet("QScrollArea{background:transparent;border:none;}"
+                             "QScrollArea>QWidget>QWidget{background:transparent;}")
+        self.detail = QWidget()
+        dv = QVBoxLayout(self.detail)
+        dv.setContentsMargins(10, 0, 10, 8)
+        dv.setSpacing(7)
+
+        self.detail_title = QLabel("请选择一条反馈")
+        self.detail_title.setObjectName("sectionTitle")
+        self.detail_title.setWordWrap(True)
+        dv.addWidget(self.detail_title)
+        self.meta = QLabel("")
+        self.meta.setObjectName("sub")
+        self.meta.setWordWrap(True)
+        self.meta.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        dv.addWidget(self.meta)
+        self.note = QLabel("")
+        self.note.setWordWrap(True)
+        self.note.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.note.setStyleSheet("QLabel{background:rgba(127,127,127,22);border-radius:8px;padding:8px;}")
+        dv.addWidget(self.note)
+
+        def _field_label(text):
+            lb = QLabel(text)
+            lb.setObjectName("sub")
+            return lb
+
+        dv.addWidget(_field_label("题干（可直接修改）"))
+        self.ed_stem = QPlainTextEdit()
+        self.ed_stem.setMinimumHeight(76)
+        self.ed_stem.setMaximumHeight(140)
+        self.ed_stem.setPlaceholderText("题干文字…")
+        dv.addWidget(self.ed_stem)
+
+        self.opt_title = _field_label("选项")
+        dv.addWidget(self.opt_title)
+        self.opt_host = QWidget()
+        self.opt_lay = QVBoxLayout(self.opt_host)
+        self.opt_lay.setContentsMargins(0, 0, 0, 0)
+        self.opt_lay.setSpacing(4)
+        dv.addWidget(self.opt_host)
+
+        dv.addWidget(_field_label("参考答案（修改答案后会同步同步到网页/App 的答案与答案区）"))
+        self.ed_answer = QPlainTextEdit()
+        self.ed_answer.setMinimumHeight(44)
+        self.ed_answer.setMaximumHeight(80)
+        self.ed_answer.setPlaceholderText("参考答案，例：A 或 流程框图")
+        dv.addWidget(self.ed_answer)
+
+        dv.addWidget(_field_label("解析"))
+        self.ed_analysis = QPlainTextEdit()
+        self.ed_analysis.setMinimumHeight(80)
+        self.ed_analysis.setMaximumHeight(160)
+        self.ed_analysis.setPlaceholderText("解析内容…")
+        dv.addWidget(self.ed_analysis)
+
+        btns = QHBoxLayout()
+        btns.setSpacing(8)
+        self.btn_save = QPushButton("保存并发布")
+        self.btn_save.setObjectName("primary")
+        self.btn_save.setCursor(Qt.PointingHandCursor)
+        self.btn_save.setToolTip("把修改写回线上试卷，网页版和 App 立即生效，同时将这条反馈标为已处理")
+        self.btn_save.clicked.connect(self._save_publish)
+        btns.addWidget(self.btn_save)
+        self.btn_done = QPushButton("标为已处理")
+        self.btn_done.clicked.connect(lambda: self._mark_done(True))
+        btns.addWidget(self.btn_done)
+        self.btn_reopen = QPushButton("恢复待处理")
+        self.btn_reopen.clicked.connect(lambda: self._mark_done(False))
+        btns.addWidget(self.btn_reopen)
+        btns.addStretch(1)
+        dv.addLayout(btns)
+        self.status = QLabel("")
+        self.status.setObjectName("sub")
+        self.status.setWordWrap(True)
+        dv.addWidget(self.status)
+        dv.addStretch(1)
+        scroll.setWidget(self.detail)
+        split.addWidget(scroll)
+        split.setStretchFactor(0, 0)
+        split.setStretchFactor(1, 1)
+        split.setSizes([225, 520])
+        lay.addWidget(split, 1)
+        self._clear_detail("登录账号并刷新后，在左侧选择一条反馈。")
+        self._refresh_badge(0)
+
+    def _token(self):
+        return (config_store.load().get("account_token") or "").strip()
+
+    def _refresh_badge(self, pending):
+        try:
+            mw = self.window()
+            btn = getattr(mw, "nav_sub", {}).get("feedback")
+            if btn is not None:
+                btn.setText("试卷反馈（%d）" % int(pending) if pending else "试卷反馈")
+        except Exception:
+            pass
+
+    def refresh(self, select_id=None):
+        """从服务器重新拉取当前账号的反馈列表。"""
+        try:
+            import account_sync
+            token = self._token()
+            if not token:
+                self._items = []
+                self._fill_list()
+                self.summary.setText("请先到「账号与设置」登录，登录后才能查看制卷反馈。")
+                self._refresh_badge(0)
+                return
+            self.summary.setText("正在从服务器加载反馈…")
+            self.status.setText("")
+            self._status_msg = ""
+            QApplication.processEvents()
+            r = account_sync.feedback_list(token)
+            if not r.get("ok"):
+                msg = r.get("msg") or "获取反馈失败"
+                self.summary.setText("加载失败：" + msg)
+                self.status.setText(msg)
+                return
+            self._items = list(r.get("items") or [])
+            self._fill_list(select_id)
+            pending = sum(1 for it in self._items if not it.get("done"))
+            self.summary.setText("共 %d 条反馈，待处理 %d 条；修改保存后会立即发布到网页版和 App。"
+                                 % (len(self._items), pending))
+            self._refresh_badge(pending)
+            if self._status_msg:
+                self.status.setText(self._status_msg)
+        except Exception as e:
+            self.summary.setText("加载失败：%s" % e)
+            self.status.setText(str(e))
+
+    def _fill_list(self, select_id=None):
+        if select_id is None and self._cur is not None:
+            select_id = self._cur.get("id")
+        only_pending = self.chk_pending.isChecked()
+        shown = [it for it in self._items if (not only_pending or not it.get("done"))]
+        self.list.blockSignals(True)
+        self.list.clear()
+        picked_row = -1
+        for idx, it in enumerate(shown):
+            status = "已处理" if it.get("done") else "待处理"
+            title = it.get("docTitle") or it.get("examTitle") or ("试卷 " + str(it.get("code") or ""))
+            paper = it.get("paperName") or ""
+            qno = int(it.get("qIndex") or 0) + 1
+            t = int(it.get("t") or 0)
+            if t > 10 ** 12:
+                t = t // 1000
+            when = time.strftime("%m-%d %H:%M", time.localtime(t)) if t else ""
+            note = str(it.get("note") or "").replace("\n", " ").strip() or "（未填写说明）"
+            who = str(it.get("fromName") or it.get("from") or "匿名用户")
+            text = "【%s】%s\n%s第%d题 · %s于 %s\n%s" % (
+                status, title, (paper + " · ") if paper else "", qno, who, when or "—", note[:120])
+            li = QListWidgetItem(text)
+            li.setData(Qt.UserRole, it)
+            self.list.addItem(li)
+            if select_id and str(it.get("id")) == str(select_id):
+                picked_row = idx
+        if not shown and select_id:
+            # 处理完最后一条待处理反馈后，再尝试选中一条（可能已被“只看待处理”过滤掉）
+            picked_row = -1
+        if picked_row < 0 and self.list.count() > 0:
+            picked_row = 0
+        self.list.blockSignals(False)
+        if picked_row >= 0:
+            self.list.setCurrentRow(picked_row)
+            self._on_current(self.list.item(picked_row), None)
+        else:
+            self._clear_detail("暂无待处理反馈。" if only_pending and self._items else "还没有收到反馈。")
+        if not only_pending:
+            pending = sum(1 for it in self._items if not it.get("done"))
+            self.summary.setText("共 %d 条反馈，待处理 %d 条；修改保存后会立即发布到网页版和 App。"
+                                 % (len(self._items), pending))
+
+    def _clear_detail(self, msg):
+        self._cur = None
+        self._orig = {}
+        self.detail_title.setText(msg)
+        self.meta.setText("")
+        self.note.setText("")
+        self.note.setVisible(False)
+        for w in (self.ed_stem, self.ed_answer, self.ed_analysis):
+            w.setPlainText("")
+            w.setEnabled(False)
+        self.opt_title.setVisible(False)
+        self.opt_host.setVisible(False)
+        self._rebuild_options([])
+        for b in (self.btn_save, self.btn_done, self.btn_reopen):
+            b.setEnabled(False)
+
+    def _rebuild_options(self, options):
+        while self.opt_lay.count():
+            item = self.opt_lay.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+        self._opt_rows = []
+        if not isinstance(options, list):
+            options = []
+        for opt in options:
+            if not isinstance(opt, dict):
+                continue
+            label = str(opt.get("label") or "")
+            text = str(opt.get("text") or "")
+            row = QWidget()
+            rh = QHBoxLayout(row)
+            rh.setContentsMargins(0, 0, 0, 0)
+            rh.setSpacing(6)
+            lb = QLabel(label + ".")
+            lb.setFixedWidth(24)
+            rh.addWidget(lb)
+            ed = QLineEdit()
+            ed.setText(text)
+            ed.setPlaceholderText("选项内容")
+            rh.addWidget(ed, 1)
+            self.opt_lay.addWidget(row)
+            self._opt_rows.append((label, ed, text))
+        visible = bool(self._opt_rows)
+        self.opt_title.setVisible(visible)
+        self.opt_host.setVisible(visible)
+
+    def _on_current(self, cur, prev):
+        if cur is None:
+            return
+        it = cur.data(Qt.UserRole)
+        if not isinstance(it, dict):
+            return
+        self._cur = it
+        q = it.get("question") if isinstance(it.get("question"), dict) else (
+            it.get("q") if isinstance(it.get("q"), dict) else {})
+        self._orig = dict(q)
+        title = it.get("docTitle") or it.get("examTitle") or ("试卷 " + str(it.get("code") or ""))
+        paper = it.get("paperName") or ""
+        qno = int(it.get("qIndex") or 0) + 1
+        status = "已处理" if it.get("done") else "待处理"
+        self.detail_title.setText("《%s》 %s第 %d 题　·　%s" % (title, (paper + " ") if paper else "", qno, status))
+        qtype = str(q.get("typeName") or q.get("type") or "")
+        meta_parts = ["短码：%s" % (it.get("code") or "")]
+        if qtype:
+            meta_parts.append("题型：%s" % qtype)
+        if it.get("fromName") or it.get("from"):
+            meta_parts.append("反馈人：%s" % (it.get("fromName") or it.get("from")))
+        self.meta.setText("　·　".join(meta_parts))
+        note = str(it.get("note") or "").strip()
+        self.note.setVisible(bool(note))
+        self.note.setText("用户反馈：" + (note or ""))
+        has_q = bool(q)
+        self.ed_stem.setPlainText(str(q.get("stem") or ""))
+        ans = q.get("answer")
+        if isinstance(ans, list):
+            ans = "、".join(str(x) for x in ans)
+        self.ed_answer.setPlainText(str(ans or ""))
+        self.ed_analysis.setPlainText(str(q.get("analysis") or ""))
+        for w in (self.ed_stem, self.ed_answer, self.ed_analysis):
+            w.setEnabled(has_q)
+        self._rebuild_options(q.get("options") if has_q else [])
+        for _label, ed, _orig in self._opt_rows:
+            ed.setEnabled(has_q)
+        self.btn_save.setEnabled(has_q)
+        self.btn_done.setEnabled(has_q and not it.get("done"))
+        self.btn_reopen.setEnabled(has_q and bool(it.get("done")))
+        self.status.setText("")
+
+    def _save_publish(self):
+        it = self._cur
+        if not it:
+            return
+        q = self._orig
+        if not q:
+            self.status.setText("这条反馈没有可修改的题目快照")
+            return
+        patch = {}
+        stem = self.ed_stem.toPlainText()
+        if stem != str(q.get("stem") or ""):
+            patch["stem"] = stem
+        ans = self.ed_answer.toPlainText()
+        old_ans = q.get("answer")
+        if isinstance(old_ans, list):
+            old_ans = "、".join(str(x) for x in old_ans)
+        if ans != str(old_ans or ""):
+            patch["answer"] = ans
+            patch["answerMd"] = ans
+        ana = self.ed_analysis.toPlainText()
+        if ana != str(q.get("analysis") or ""):
+            patch["analysis"] = ana
+        if self._opt_rows:
+            opts = []
+            changed = False
+            for label, ed, orig_text in self._opt_rows:
+                txt = ed.text()
+                if txt != orig_text:
+                    changed = True
+                opts.append({"label": label, "text": txt})
+            if changed:
+                patch["options"] = opts
+        if not patch:
+            self.status.setText("没有修改内容。如果只想关闭反馈，请点「标为已处理」。")
+            return
+        token = self._token()
+        if not token:
+            self.status.setText("请先登录 Knowlib 账号")
+            return
+        self.btn_save.setEnabled(False)
+        self.status.setText("正在保存并发布到线上…")
+        QApplication.processEvents()
+        try:
+            import account_sync
+            r = account_sync.feedback_edit(token, it.get("id"), patch)
+        except Exception as e:
+            r = {"ok": False, "msg": "保存出错：%s" % e}
+        self.btn_save.setEnabled(True)
+        if not r.get("ok"):
+            self.status.setText("保存失败：" + (r.get("msg") or "未知错误"))
+            return
+        title = it.get("docTitle") or "试卷"
+        self.refresh(select_id=str(it.get("id")))
+        self._status_msg = "已保存并发布：《%s》已更新到线上（版本 %s），网页版和 App 现在都会读到新内容。" % (
+            title, (r.get("doc") or {}).get("v", "—"))
+        self.status.setText(self._status_msg)
+
+    def _mark_done(self, done):
+        it = self._cur
+        if not it:
+            return
+        token = self._token()
+        if not token:
+            self.status.setText("请先登录 Knowlib 账号")
+            return
+        self.status.setText("正在更新状态…")
+        QApplication.processEvents()
+        try:
+            import account_sync
+            r = account_sync.feedback_done(token, [it.get("id")], done)
+        except Exception as e:
+            r = {"ok": False, "msg": "状态更新出错：%s" % e}
+        if not r.get("ok"):
+            self.status.setText("更新失败：" + (r.get("msg") or "未知错误"))
+            return
+        self.refresh(select_id=str(it.get("id")))
+        self._status_msg = "已标记为待处理" if not done else "已标为已处理"
+        self.status.setText(self._status_msg)
+
+
 class PaperHubPage(QWidget):
     """试卷主页面：在线试卷 / 历史试卷 / 试卷后台 / 组卷。"""
 
     TABS = (("online", "在线答题"), ("hist", "我的试卷"),
-            ("dash", "作答统计"), ("compose", "新建试卷"))
+            ("dash", "作答统计"), ("compose", "新建试卷"), ("feedback", "试卷反馈"))
     TAB_INFO = {
         "online": ("在线答题", "粘贴同学发来的试卷链接开始作答；每题可加入题库，整份试卷可收藏到账号。"),
         "hist": ("我的试卷", "本机和当前账号的试卷集中在这里；选中后可打开、查看作答统计或复制链接。"),
         "dash": ("作答统计", "查看试卷的浏览、作答和得分情况；在顶部切换试卷，逐题统计会随选择更新。"),
         "compose": ("新建试卷", "从题库勾选题目或导入文件，填写标题后导出文档，或发布为在线试卷。"),
+        "feedback": ("试卷反馈", "查看用户反馈的题目问题，直接修改题干、选项、答案和解析并保存发布；修改会立即同步到网页版和 App。"),
     }
 
     def __init__(self, parent=None):
@@ -4298,6 +4702,10 @@ class PaperHubPage(QWidget):
         vc.addWidget(self.compose_stat)
         self.stack.addWidget(self.pane_compose)
 
+        # 试卷反馈收件箱
+        self.feedback = _FeedbackInbox(self)
+        self.stack.addWidget(self.feedback)
+
         self._tab = "online"
         self.show_tab("online")
 
@@ -4312,7 +4720,7 @@ class PaperHubPage(QWidget):
         self.pg_sub.setText(_psub)
         for k, b in self.btn_tabs.items():
             b.setChecked(k == key)
-        idx = {"online": 0, "hist": 1, "dash": 2, "compose": 3}.get(key, 0)
+        idx = {"online": 0, "hist": 1, "dash": 2, "compose": 3, "feedback": 4}.get(key, 0)
         self.stack.setCurrentIndex(idx)
         try:
             if self.on_tab:
@@ -4327,6 +4735,8 @@ class PaperHubPage(QWidget):
             self.reload_bank()
         elif key == "dash":
             self.dash._reload_papers()
+        elif key == "feedback":
+            self.feedback.refresh()
 
     # ---------- 在线试卷
     def open_online(self, code):
@@ -4952,7 +5362,14 @@ class BankPage(QWidget):
         self.stat.setText("正在生成在线试卷…")
         try:
             doc = self._items_to_doc(items, title)
-            url = online_quiz.share(doc, author="PC-" + (os.environ.get("COMPUTERNAME") or ""))
+            _cfg_now = config_store.load()
+            _tok = (_cfg_now.get("account_token") or "").strip()
+            _user = _cfg_now.get("account_user") or {}
+            if not isinstance(_user, dict):
+                _user = {}
+            _author = (str(_user.get("uid") or _user.get("username") or "").strip()
+                       if _tok else "") or ("PC-" + (os.environ.get("COMPUTERNAME") or "DEVICE"))
+            url = online_quiz.share(doc, author=_author, token=_tok)
         except Exception as e:
             self.stat.setText("生成链接失败：%s" % e)
             return
@@ -5769,7 +6186,8 @@ class MainWindow(QWidget):
         self._nav_text = {}
         self.nav_sub = {}
         _PAPER_SUB = (("online", "在线答题"), ("hist", "我的试卷"),
-                      ("dash", "作答统计"), ("compose", "新建试卷"))
+                      ("dash", "作答统计"), ("compose", "新建试卷"),
+                      ("feedback", "试卷反馈"))
         for key, icon, text in (("home", "\ue721", "截屏搜题"),
                                 ("online", "\ue774", "试卷中心"),
                                 ("history", "\ue81c", "搜题记录"),
@@ -6349,6 +6767,13 @@ class MainWindow(QWidget):
             def run(self_):
                 try:
                     import cloud_sync
+                    import account_sync
+                    try:
+                        _tok = (config_store.load().get("account_token") or "").strip()
+                        if _tok:
+                            account_sync.link_identities(_tok, ["PC-" + (os.environ.get("COMPUTERNAME") or "DEVICE")])
+                    except Exception:
+                        pass
                     self_.done.emit(cloud_sync.sync_now())
                 except Exception as e:
                     self_.done.emit({"ok": False, "msg": "%s: %s" % (type(e).__name__, e)})
