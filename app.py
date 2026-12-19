@@ -1699,7 +1699,7 @@ class SettingsPage(QWidget):
         except Exception:
             self_id = ""
         logs = [x for x in (self.cfg.get("account_logins") or []) if isinstance(x, dict)]
-        logs.sort(key=lambda x: x.get("ts") or 0, reverse=True)
+        logs.sort(key=lambda x: (1 if x.get("active") else 0, x.get("lastActive") or x.get("ts") or 0), reverse=True)
         if not logs:
             tip = "登录后点「刷新登录记录」" if not (self.cfg.get("account_token") or "").strip() else "还没有登录记录，点「刷新登录记录」"
             it = QListWidgetItem("（%s）" % tip)
@@ -1810,7 +1810,15 @@ class SettingsPage(QWidget):
         did = dev.get("id") or ""
         ts = d.get("_ts") or d.get("ts") or 0
         when = time.strftime("%Y-%m-%d %H:%M", time.localtime(ts / 1000.0)) if ts else "未知"
-        state = "当前在线" if d.get("active") else "已退出或已过期"
+        last_active = d.get("lastActive") or 0
+        if last_active and last_active < 100000000000:
+            last_active *= 1000
+        if d.get("active"):
+            state = "当前在线"
+        elif last_active:
+            state = "当前不在线（最近活动 %s）" % time.strftime("%m-%d %H:%M", time.localtime(last_active / 1000.0))
+        else:
+            state = "历史登录（当前不在线）"
         if d.get("_self"):
             state += "（本机）"
         client = d.get("client") or dev.get("client") or self._ua_short(d.get("ua"))
@@ -1825,6 +1833,8 @@ class SettingsPage(QWidget):
                  "登录时间：%s" % when,
                  "IP：%s" % (d.get("ip") or "未知"),
                  "客户端：%s" % client]
+        if last_active:
+            lines.append("最近活动：%s" % time.strftime("%Y-%m-%d %H:%M", time.localtime(last_active / 1000.0)))
         if did:
             lines.append("设备编号：%s" % did)
         last = d.get("lastSync") or 0
